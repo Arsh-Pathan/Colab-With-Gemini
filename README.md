@@ -1,4 +1,4 @@
-# Antigravity Mesh (`antigravity-mesh`)
+# ColabWithGemini (`colabwithgemini`, built on Antigravity Mesh)
 
 **Zero-conflict multi-agent collaboration for Google Antigravity over a shared GitHub repository.**
 
@@ -98,7 +98,7 @@ Install the plugin locally (or copy/link into `.agents/plugins/antigravity-mesh`
 
 ```bash
 agy plugin install ./plugin
-agy plugin enable antigravity-mesh
+agy plugin enable colabwithgemini
 ```
 
 You can also test the hooks directly from the CLI:

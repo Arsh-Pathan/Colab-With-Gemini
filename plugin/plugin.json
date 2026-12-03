@@ -1,6 +1,6 @@
 {
-  "name": "antigravity-mesh",
-  "displayName": "Antigravity Mesh",
+  "name": "colabwithgemini",
+  "displayName": "ColabWithGemini",
   "version": "1.0.0",
   "description": "Zero-conflict multi-agent collaboration over a shared GitHub repository with autonomous Autopilot Mode and peer agent handoffs.",
   "author": {
