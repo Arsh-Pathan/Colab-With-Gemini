@@ -1,0 +1,15 @@
+# Local-only Antigravity Mesh runtime state (never shared across teammates)
+.antigravity-mesh/.autopilot_enabled
+.antigravity-mesh/.autopilot_status.json
+.antigravity-mesh/.emit_state.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / VS Code Extension
+ui-extension/node_modules/
+ui-extension/out/
+ui-extension/*.vsix
+.vscode-test/

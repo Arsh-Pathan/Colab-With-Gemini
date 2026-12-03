@@ -1,0 +1,85 @@
+{
+  "name": "antigravity-mesh-ui",
+  "displayName": "Antigravity Mesh",
+  "description": "Live multi-agent collaboration sidebar, Autopilot Mode controller, instant change request box, and branch merge helper for Antigravity Mesh.",
+  "version": "1.0.0",
+  "publisher": "antigravity-mesh",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Arsh-Pathan/With-Gemini.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onView:antigravityMesh.panel",
+    "workspaceContains:**/.antigravity-mesh/**"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-mesh",
+          "title": "Agent Mesh",
+          "icon": "media/mesh-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-mesh": [
+        {
+          "type": "webview",
+          "id": "antigravityMesh.panel",
+          "name": "Agent Mesh"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravityMesh.refresh",
+        "title": "Agent Mesh: Sync & Refresh",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "antigravityMesh.toggleAutopilot",
+        "title": "Agent Mesh: Toggle Autopilot Mode"
+      },
+      {
+        "command": "antigravityMesh.submitRequest",
+        "title": "Agent Mesh: Submit Change Request"
+      },
+      {
+        "command": "antigravityMesh.mergeBranch",
+        "title": "Agent Mesh: Merge Agent Branch into Main"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "antigravityMesh.refresh",
+          "when": "view == antigravityMesh.panel",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "typecheck": "tsc --noEmit -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.1",
+    "typescript": "^5.5.4"
+  }
+}

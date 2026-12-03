@@ -1,0 +1,18 @@
+{
+  "antigravity-mesh-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/mesh_sync.py --mode inject",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/mesh_sync.py --mode emit",
+        "timeout": 45
+      }
+    ]
+  }
+}

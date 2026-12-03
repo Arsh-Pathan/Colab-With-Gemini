@@ -1,0 +1,20 @@
+{
+  "name": "antigravity-mesh",
+  "displayName": "Antigravity Mesh",
+  "version": "1.0.0",
+  "description": "Zero-conflict multi-agent collaboration over a shared GitHub repository with autonomous Autopilot Mode and peer agent handoffs.",
+  "author": {
+    "name": "Arsh Pathan",
+    "url": "https://github.com/Arsh-Pathan/With-Gemini"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Arsh-Pathan/With-Gemini.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Sync with the Agent Mesh and claim the highest-priority open request",
+    "Decompose this feature request into parallel sub-tasks for online peer agents",
+    "Answer pending @agent questions and hand off completed branch work"
+  ]
+}
