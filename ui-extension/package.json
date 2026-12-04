@@ -1,8 +1,8 @@
 {
-  "name": "antigravity-mesh-ui",
-  "displayName": "Antigravity Mesh",
-  "description": "Live multi-agent collaboration sidebar, Autopilot Mode controller, instant change request box, and branch merge helper for Antigravity Mesh.",
-  "version": "1.0.0",
+  "name": "colabwithgemini-ui",
+  "displayName": "ColabWithGemini",
+  "description": "Gemini-inspired live multi-agent collaboration sidebar, expressive teammate personas, Kanban board, Autopilot controller, and conflict-checked branch merges.",
+  "version": "2.0.0",
   "publisher": "antigravity-mesh",
   "license": "MIT",
   "repository": {
@@ -72,14 +72,17 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
+    "build:mcp-app": "node mcp-app/build.mjs",
     "watch": "tsc -watch -p ./",
     "typecheck": "tsc --noEmit -p ./",
-    "package": "vsce package"
+    "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.28.2",
     "typescript": "^5.5.4"
   }
 }

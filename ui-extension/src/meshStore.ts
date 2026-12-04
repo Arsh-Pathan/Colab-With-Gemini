@@ -5,6 +5,7 @@ import * as path from 'path';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(cp.execFile);
+const DEFAULT_CLAIM_TTL_SEC = 1800;
 
 export type AutopilotStateLabel =
   | 'Idle'
@@ -13,6 +14,31 @@ export type AutopilotStateLabel =
   | 'Waiting on Peer Agent'
   | 'Paused'
   | 'Stopped';
+
+export interface GeminiPersona {
+  key: string;
+  title: string;
+  role: string;
+  primary: string;
+  accent: string;
+  glow: string;
+  glyph: string;
+}
+
+const GEMINI_PERSONAS: GeminiPersona[] = [
+  { key: 'sapphire', title: 'Sapphire Spark', role: 'Celestial Architect', primary: '#4285F4', accent: '#60A5FA', glow: 'rgba(66,133,244,0.24)', glyph: '✦' },
+  { key: 'iris', title: 'Cosmic Iris', role: 'Constellation Weaver', primary: '#9B72CB', accent: '#C084FC', glow: 'rgba(155,114,203,0.24)', glyph: '✧' },
+  { key: 'coral', title: 'Coral Nova', role: 'Velocity Pioneer', primary: '#D96570', accent: '#FB7185', glow: 'rgba(217,101,112,0.24)', glyph: '✺' },
+  { key: 'mint', title: 'Mint Pulse', role: 'Systems Guardian', primary: '#34A853', accent: '#34D399', glow: 'rgba(52,168,83,0.24)', glyph: '❖' },
+  { key: 'solar', title: 'Solar Flare', role: 'Precision Navigator', primary: '#FBBC04', accent: '#FBBF24', glow: 'rgba(251,188,4,0.24)', glyph: '✴' },
+  { key: 'cyan', title: 'Cyan Orbit', role: 'Protocol Pathfinder', primary: '#24C1E0', accent: '#38BDF8', glow: 'rgba(36,193,224,0.24)', glyph: '✵' },
+];
+
+export function getAgentPersona(identifier: string): GeminiPersona {
+  const slug = sanitizeSlug(identifier.replace(/-agent$/i, ''), 'gemini');
+  const digest = crypto.createHash('sha256').update(slug, 'utf8').digest();
+  return GEMINI_PERSONAS[digest[0] % GEMINI_PERSONAS.length];
+}
 
 export interface AutopilotStatus {
   enabled: boolean;
@@ -35,6 +61,7 @@ export interface MeshFeedItem {
   type: string;
   author: string;
   agentId: string;
+  persona: GeminiPersona;
   to: string;
   branch: string;
   timestampMs: number;
@@ -45,28 +72,50 @@ export interface MeshFeedItem {
   priority?: string;
   status?: 'open' | 'claimed' | 'completed';
   claimedBy?: string;
+  answered?: boolean;
   filesChanged?: string[];
   testsPassed?: boolean;
 }
 
+export interface RosterMember {
+  agentId: string;
+  gitUser: string;
+  persona: GeminiPersona;
+  branch: string;
+  presence: 'online' | 'recent' | 'idle';
+  claimedCount: number;
+  completedCount: number;
+  isSelf: boolean;
+}
+
 export interface AgentBranchInfo {
   branch: string;
+  owner: string;
+  persona: GeminiPersona;
   local: boolean;
   remote: boolean;
   sha: string;
   aheadCount: number;
+  behindCount: number;
+  cleanMerge: boolean;
+  conflicts: string[];
   completed: boolean;
   updatedAt: string;
 }
 
 export interface MeshSnapshot {
   workspaceRoot: string;
+  workspaceName: string;
+  originUrl: string;
+  invitePrompt: string;
   gitUser: string;
   agentId: string;
+  persona: GeminiPersona;
   currentBranch: string;
   mainBranch: string;
   autopilot: AutopilotStatus;
   feed: MeshFeedItem[];
+  roster: RosterMember[];
   knownAgents: string[];
   agentBranches: AgentBranchInfo[];
   openRequestCount: number;
@@ -103,20 +152,29 @@ export class MeshStore {
   }
 
   private async runGit(args: string[], extraEnv?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
-    try {
-      const { stdout, stderr } = await execFileAsync('git', ['-C', this.workspaceRoot, ...args], {
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extraEnv },
-        timeout: 30000,
-      });
-      return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() };
-    } catch (err: unknown) {
-      const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-      return {
-        code: typeof e.code === 'number' ? e.code : 1,
-        stdout: (e.stdout ?? '').toString().trim(),
-        stderr: (e.stderr ?? e.message ?? '').toString().trim(),
-      };
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const { stdout, stderr } = await execFileAsync('git', ['-C', this.workspaceRoot, ...args], {
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extraEnv },
+          timeout: 30000,
+        });
+        return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() };
+      } catch (err: unknown) {
+        const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+        const stderr = (e.stderr ?? e.message ?? '').toString().trim();
+        const stdout = (e.stdout ?? '').toString().trim();
+        if ((stderr.includes('index.lock') || stdout.includes('index.lock')) && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+          continue;
+        }
+        return {
+          code: typeof e.code === 'number' ? e.code : 1,
+          stdout,
+          stderr,
+        };
+      }
     }
+    return { code: 1, stdout: '', stderr: 'git index.lock contention' };
   }
 
   private async ensureDirs(): Promise<void> {
@@ -181,7 +239,7 @@ export class MeshStore {
             records.push(rec);
           }
         } catch {
-          // Ignore malformed individual files so the feed never breaks
+          // Ignore malformed individual files
         }
       }
       records.sort((a, b) => {
@@ -198,7 +256,18 @@ export class MeshStore {
   }
 
   private async readAutopilotStatus(agentId: string, currentBranch: string): Promise<AutopilotStatus> {
-    const enabled = fs.existsSync(this.enabledFlagPath);
+    let enabled = fs.existsSync(this.enabledFlagPath);
+    if (enabled) {
+      try {
+        const rawFlag = (await fs.promises.readFile(this.enabledFlagPath, 'utf8')).trim().toLowerCase();
+        if (['0', 'false', 'off', 'no', 'disabled'].includes(rawFlag)) {
+          enabled = false;
+        }
+      } catch {
+        // Keep enabled true
+      }
+    }
+
     const defaults: AutopilotStatus = {
       enabled,
       state: enabled ? 'Idle' : 'Stopped',
@@ -235,6 +304,43 @@ export class MeshStore {
     }
   }
 
+  private async checkMergeability(mainBranch: string, sourceRef: string): Promise<{ ahead: number; behind: number; clean: boolean; conflicts: string[] }> {
+    let baseRef = mainBranch;
+    if ((await this.runGit(['rev-parse', '--verify', '--quiet', baseRef])).code !== 0) {
+      if ((await this.runGit(['rev-parse', '--verify', '--quiet', `origin/${baseRef}`])).code === 0) {
+        baseRef = `origin/${baseRef}`;
+      } else {
+        return { ahead: 0, behind: 0, clean: true, conflicts: [] };
+      }
+    }
+
+    let ahead = 0;
+    let behind = 0;
+    const counts = await this.runGit(['rev-list', '--left-right', '--count', `${baseRef}...${sourceRef}`]);
+    if (counts.code === 0 && counts.stdout) {
+      const parts = counts.stdout.split(/\s+/);
+      if (parts.length === 2) {
+        behind = Number(parts[0]) || 0;
+        ahead = Number(parts[1]) || 0;
+      }
+    }
+    if (ahead === 0) {
+      return { ahead, behind, clean: true, conflicts: [] };
+    }
+
+    const mt = await this.runGit(['merge-tree', '--write-tree', '--name-only', baseRef, sourceRef]);
+    if (mt.code === 0) {
+      return { ahead, behind, clean: true, conflicts: [] };
+    }
+    const conflicts = mt.stdout
+      .split(/\r?\n/)
+      .slice(1)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('Auto-merging ') && !l.startsWith('CONFLICT '))
+      .slice(0, 12);
+    return { ahead, behind, clean: false, conflicts };
+  }
+
   private async listAgentBranches(mainBranch: string, completedBranches: Set<string>): Promise<AgentBranchInfo[]> {
     const res = await this.runGit([
       'for-each-ref',
@@ -255,12 +361,18 @@ export class MeshStore {
       const [ref, sha = '', updatedAt = ''] = trimmed.split('|');
       const isRemote = ref.startsWith('origin/');
       const branchName = isRemote ? ref.slice('origin/'.length) : ref;
+      const owner = branchName.includes('/') ? branchName.split('/')[1] : branchName;
       const existing = byName.get(branchName) ?? {
         branch: branchName,
+        owner,
+        persona: getAgentPersona(owner),
         local: false,
         remote: false,
         sha,
         aheadCount: 0,
+        behindCount: 0,
+        cleanMerge: true,
+        conflicts: [],
         completed: completedBranches.has(branchName),
         updatedAt,
       };
@@ -277,16 +389,18 @@ export class MeshStore {
     const branches = Array.from(byName.values());
     for (const b of branches) {
       const refToCompare = b.local ? b.branch : `origin/${b.branch}`;
-      const rev = await this.runGit(['rev-list', '--count', `${mainBranch}..${refToCompare}`]);
-      if (rev.code === 0 && /^\d+$/.test(rev.stdout)) {
-        b.aheadCount = Number(rev.stdout);
-      }
+      const info = await this.checkMergeability(mainBranch, refToCompare);
+      b.aheadCount = info.ahead;
+      b.behindCount = info.behind;
+      b.cleanMerge = info.clean;
+      b.conflicts = info.conflicts;
     }
     return branches.sort((a, b) => a.branch.localeCompare(b.branch));
   }
 
   public async getSnapshot(): Promise<MeshSnapshot> {
     await this.ensureDirs();
+    const nowMs = Date.now();
     const [gitUser, currentBranch, mainBranch, requests, claims, events] = await Promise.all([
       this.getGitUser(),
       this.getCurrentBranch(),
@@ -299,27 +413,49 @@ export class MeshStore {
     const agentId = `${gitUser}-agent`;
     const autopilot = await this.readAutopilotStatus(agentId, currentBranch);
 
-    const claimsByTarget = new Map<string, Record<string, unknown>>();
-    for (const c of claims) {
-      const targetId = String(c.target_id ?? c.request_id ?? '').trim();
-      if (targetId && !claimsByTarget.has(targetId)) {
-        claimsByTarget.set(targetId, c);
-      }
-    }
-
+    const lastActivityByAgent = new Map<string, number>();
     const completedIds = new Set<string>();
     const answeredQuestions = new Set<string>();
     const completedBranches = new Set<string>();
-    const knownAgentsSet = new Set<string>([agentId]);
+    const rosterMap = new Map<string, RosterMember & { lastSeenMs: number }>();
+
+    const touchRoster = (rawAuthor: string, rawAgentId: string, tsMs: number, branch = '') => {
+      const slug = sanitizeSlug(rawAuthor || rawAgentId.replace(/-agent$/i, ''), 'teammate');
+      const aid = `${slug}-agent`;
+      const existing = rosterMap.get(aid) ?? {
+        agentId: aid,
+        gitUser: slug,
+        persona: getAgentPersona(slug),
+        branch: `agent/${slug}`,
+        presence: 'idle' as const,
+        claimedCount: 0,
+        completedCount: 0,
+        isSelf: slug === gitUser,
+        lastSeenMs: 0,
+      };
+      if (tsMs > existing.lastSeenMs) {
+        existing.lastSeenMs = tsMs;
+      }
+      if (branch && branch.startsWith('agent/')) {
+        existing.branch = branch;
+      }
+      rosterMap.set(aid, existing);
+      return existing;
+    };
+
+    touchRoster(gitUser, agentId, nowMs);
 
     for (const ev of events) {
       const evType = String(ev.type ?? '').toUpperCase();
-      const sender = String(ev.agent_id ?? ev.author ?? '').trim();
-      if (sender) {
-        knownAgentsSet.add(sender);
+      const sender = String(ev.agent_id ?? `${ev.author ?? 'agent'}-agent`).trim();
+      const ts = Number(ev.timestamp_ms ?? 0);
+      if (sender && ts > (lastActivityByAgent.get(sender) ?? 0)) {
+        lastActivityByAgent.set(sender, ts);
       }
+      const member = touchRoster(String(ev.author ?? ''), sender, ts, String(ev.branch ?? ''));
       const taskId = String(ev.task_id ?? ev.request_id ?? '').trim();
       if (evType === 'TASK_COMPLETED') {
+        member.completedCount += 1;
         if (taskId) {
           completedIds.add(taskId);
         }
@@ -338,6 +474,23 @@ export class MeshStore {
       }
     }
 
+    const claimsByTarget = new Map<string, Record<string, unknown>>();
+    for (const c of claims) {
+      const targetId = String(c.target_id ?? c.request_id ?? '').trim();
+      const holder = String(c.agent_id ?? `${c.author ?? 'agent'}-agent`);
+      const ts = Number(c.timestamp_ms ?? 0);
+      touchRoster(String(c.author ?? ''), holder, ts, String(c.branch ?? ''));
+      if (!targetId || claimsByTarget.has(targetId)) {
+        continue;
+      }
+      const ttlSec = typeof c.lease_ttl_sec === 'number' ? c.lease_ttl_sec : DEFAULT_CLAIM_TTL_SEC;
+      const latestBeat = Math.max(ts, lastActivityByAgent.get(holder) ?? 0);
+      const expired = ttlSec > 0 && !completedIds.has(targetId) && nowMs - latestBeat > ttlSec * 1000;
+      if (!expired) {
+        claimsByTarget.set(targetId, c);
+      }
+    }
+
     const feed: MeshFeedItem[] = [];
     let openRequestCount = 0;
     let openQuestionCount = 0;
@@ -350,13 +503,16 @@ export class MeshStore {
         status = 'completed';
       } else if (claim) {
         status = 'claimed';
+        const holder = String(claim.agent_id ?? claim.author ?? '');
+        const m = touchRoster(holder.replace(/-agent$/i, ''), holder, Number(req.timestamp_ms ?? 0));
+        m.claimedCount += 1;
       } else {
         openRequestCount += 1;
       }
 
       const author = String(req.author ?? 'teammate');
       const reqAgent = String(req.agent_id ?? `${author}-agent`);
-      knownAgentsSet.add(reqAgent);
+      touchRoster(author, reqAgent, Number(req.timestamp_ms ?? 0));
 
       feed.push({
         id,
@@ -364,6 +520,7 @@ export class MeshStore {
         type: 'CHANGE_REQUEST',
         author,
         agentId: reqAgent,
+        persona: getAgentPersona(author),
         to: String(req.target_agent ?? req.to ?? 'all'),
         branch: String(req.branch ?? mainBranch),
         timestampMs: Number(req.timestamp_ms ?? 0),
@@ -380,21 +537,25 @@ export class MeshStore {
     for (const ev of events) {
       const id = String(ev.id ?? '');
       const evType = String(ev.type ?? 'STATUS_UPDATE').toUpperCase();
-      if (evType === 'AGENT_QUESTION' && !answeredQuestions.has(id)) {
+      const isAnswered = answeredQuestions.has(id);
+      if (evType === 'AGENT_QUESTION' && !isAnswered) {
         openQuestionCount += 1;
       }
+      const author = String(ev.author ?? 'agent');
       feed.push({
         id,
         kind: 'event',
         type: evType,
-        author: String(ev.author ?? 'agent'),
-        agentId: String(ev.agent_id ?? `${ev.author ?? 'agent'}-agent`),
+        author,
+        agentId: String(ev.agent_id ?? `${author}-agent`),
+        persona: getAgentPersona(author),
         to: String(ev.to ?? 'all'),
         branch: String(ev.branch ?? ''),
         timestampMs: Number(ev.timestamp_ms ?? 0),
         createdAt: String(ev.created_at ?? ''),
         summary: String(ev.summary ?? ev.message ?? ''),
         message: String(ev.message ?? ev.summary ?? ''),
+        answered: evType === 'AGENT_QUESTION' ? isAnswered : undefined,
         filesChanged: Array.isArray(ev.files_changed) ? ev.files_changed.map(String) : undefined,
         testsPassed: typeof ev.tests_passed === 'boolean' ? ev.tests_passed : undefined,
       });
@@ -402,16 +563,52 @@ export class MeshStore {
 
     feed.sort((a, b) => a.timestampMs - b.timestampMs);
     const agentBranches = await this.listAgentBranches(mainBranch, completedBranches);
+    for (const b of agentBranches) {
+      touchRoster(b.owner, `${b.owner}-agent`, 0, b.branch);
+    }
+
+    const roster: RosterMember[] = Array.from(rosterMap.values())
+      .map((m) => {
+        const ageSec = m.lastSeenMs ? Math.max(0, Math.floor((nowMs - m.lastSeenMs) / 1000)) : 999999;
+        const presence: 'online' | 'recent' | 'idle' =
+          m.isSelf || ageSec <= 300 ? 'online' : ageSec <= 3600 ? 'recent' : 'idle';
+        return {
+          agentId: m.agentId,
+          gitUser: m.gitUser,
+          persona: m.persona,
+          branch: m.branch,
+          presence,
+          claimedCount: m.claimedCount,
+          completedCount: m.completedCount,
+          isSelf: m.isSelf,
+        };
+      })
+      .sort((a, b) => (a.isSelf === b.isSelf ? a.agentId.localeCompare(b.agentId) : a.isSelf ? -1 : 1));
+
+    const originRes = await this.runGit(['remote', 'get-url', 'origin']);
+    const originUrl = originRes.code === 0 ? originRes.stdout : '';
+    const workspaceName = path.basename(this.workspaceRoot);
+    const invitePrompt =
+      `Join my ColabWithGemini multi-agent session on \`${workspaceName}\`!\n\n` +
+      `1. Clone or open \`${originUrl || workspaceName}\` and pull latest \`${mainBranch}\`.\n` +
+      `2. Verify \`git config user.name\` is set to your handle, then run \`git checkout -B agent/<your_git_user>\`.\n` +
+      `3. Install & enable the ColabWithGemini plugin (\`agy plugin install ./plugin && agy plugin enable colabwithgemini\`).\n` +
+      `4. Open Colab Studio (\`open_colab_studio\`), sync \`.antigravity-mesh/\`, and greet \`@${agentId}\` with a \`STATUS_UPDATE\` mesh-event!`;
 
     return {
       workspaceRoot: this.workspaceRoot,
+      workspaceName,
+      originUrl,
+      invitePrompt,
       gitUser,
       agentId,
+      persona: getAgentPersona(gitUser),
       currentBranch,
       mainBranch,
       autopilot,
       feed,
-      knownAgents: Array.from(knownAgentsSet).sort(),
+      roster,
+      knownAgents: roster.map((r) => r.agentId),
       agentBranches,
       openRequestCount,
       openQuestionCount,
@@ -482,14 +679,14 @@ export class MeshStore {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       const pushRes = await this.runGit(['push', '-u', 'origin', branch]);
       if (pushRes.code === 0) {
-        return { ok: true, message: `Request pushed to origin/${branch}.` };
+        return { ok: true, message: `Synced to origin/${branch}.` };
       }
       const syncRes = await this.syncWithRemote();
       if (!syncRes.ok) {
         return { ok: false, message: `Push failed & rebase failed: ${syncRes.message}` };
       }
     }
-    return { ok: false, message: 'Push failed after retries; request kept in local commit.' };
+    return { ok: false, message: 'Push failed after retries; record kept in local commit.' };
   }
 
   public async submitChangeRequest(
@@ -512,6 +709,7 @@ export class MeshStore {
       description: description.trim() || title.trim(),
       target_agent: targetAgent.trim().replace(/^@/, '') || 'all',
       priority,
+      lease_ttl_sec: DEFAULT_CLAIM_TTL_SEC,
       author: gitUser,
       agent_id: `${gitUser}-agent`,
       timestamp_ms: ts,
@@ -522,6 +720,41 @@ export class MeshStore {
     const sync = await this.commitAndPushSingleFile(
       targetPath,
       `mesh(request): ${payload.title.slice(0, 60)}`,
+    );
+    return { ...sync, filePath: targetPath };
+  }
+
+  public async submitPeerQuestion(
+    summary: string,
+    details: string,
+    targetAgent: string,
+  ): Promise<{ ok: boolean; message: string; filePath?: string }> {
+    await this.ensureDirs();
+    const gitUser = await this.getGitUser();
+    const branch = await this.getCurrentBranch();
+    const ts = Date.now();
+    const shortUuid = crypto.randomBytes(4).toString('hex');
+    const filename = `${ts}-${gitUser}-${shortUuid}.json`;
+    const targetPath = path.join(this.eventsDir, filename);
+    const to = targetAgent.trim().replace(/^@/, '') || 'all';
+
+    const payload = {
+      id: filename.replace(/\.json$/i, ''),
+      type: 'AGENT_QUESTION',
+      to,
+      branch,
+      summary: summary.trim().slice(0, 200),
+      message: `@${to}: ${summary.trim()}${details.trim() && details.trim() !== summary.trim() ? '\n' + details.trim() : ''}`,
+      author: gitUser,
+      agent_id: `${gitUser}-agent`,
+      timestamp_ms: ts,
+      created_at: new Date(ts).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    };
+
+    await fs.promises.writeFile(targetPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    const sync = await this.commitAndPushSingleFile(
+      targetPath,
+      `mesh(question): ${gitUser}-agent -> @${to}`,
     );
     return { ...sync, filePath: targetPath };
   }
@@ -552,14 +785,13 @@ export class MeshStore {
     if (this.daemonProcess && !this.daemonProcess.killed && this.daemonProcess.exitCode === null) {
       return;
     }
-    // Check if an external daemon recently updated .autopilot_status.json with an active PID
     try {
       if (fs.existsSync(this.statusFilePath)) {
         const raw = JSON.parse(fs.readFileSync(this.statusFilePath, 'utf8')) as { pid?: number; state?: string };
         if (raw.pid && raw.state !== 'Stopped' && raw.state !== 'Paused') {
           try {
             process.kill(raw.pid, 0);
-            return; // External daemon is alive
+            return;
           } catch {
             // Stale PID; spawn fresh daemon
           }
@@ -599,14 +831,22 @@ export class MeshStore {
     const mainBranch = await this.getMainBranch();
     await this.runGit(['fetch', 'origin', '--prune']);
 
+    const hasLocal = (await this.runGit(['show-ref', '--verify', '--quiet', `refs/heads/${cleanBranch}`])).code === 0;
+    const mergeTarget = hasLocal ? cleanBranch : `origin/${cleanBranch}`;
+
+    const dry = await this.checkMergeability(mainBranch, mergeTarget);
+    if (!dry.clean) {
+      return {
+        ok: false,
+        message: `Conflict detected merging ${mergeTarget} into ${mainBranch}: ${dry.conflicts.join(', ') || 'overlapping edits'}`,
+      };
+    }
+
     const checkoutMain = await this.runGit(['checkout', mainBranch]);
     if (checkoutMain.code !== 0) {
       return { ok: false, message: `Could not switch to ${mainBranch}: ${checkoutMain.stderr}` };
     }
 
-    // Ensure local agent branch or remote tracking ref is merged
-    const hasLocal = (await this.runGit(['show-ref', '--verify', '--quiet', `refs/heads/${cleanBranch}`])).code === 0;
-    const mergeTarget = hasLocal ? cleanBranch : `origin/${cleanBranch}`;
     const mergeRes = await this.runGit(['merge', '--no-ff', mergeTarget, '-m', `mesh(merge): integrate ${cleanBranch} into ${mainBranch}`]);
     if (mergeRes.code !== 0) {
       await this.runGit(['merge', '--abort']);

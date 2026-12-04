@@ -225,6 +225,116 @@ class MeshSystemTests(unittest.TestCase):
             status2 = json.loads(daemon2.status_file_path.read_text(encoding="utf-8"))
             self.assertEqual(status2["state"], "Paused")
 
+    def test_claim_lease_expiration_and_merge_tree_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+            (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            req_path = mesh_core.write_immutable_record(
+                dirs["requests"],
+                "alice",
+                {"type": "CHANGE_REQUEST", "title": "Refactor cache", "priority": "high"},
+                timestamp_ms=1700000000000,
+            )
+            req_id = req_path.stem
+            # Bob claims with 60s lease at t=1700000001000
+            mesh_core.write_immutable_record(
+                dirs["claims"],
+                "bob",
+                {"type": "TASK_CLAIMED", "target_id": req_id, "lease_ttl_sec": 60},
+                timestamp_ms=1700000001000,
+            )
+
+            # Within lease window (t + 30s): request is claimed
+            state_active = mesh_core.load_mesh_state(repo, reference_ms=1700000031000)
+            self.assertEqual(len(state_active.open_requests), 0)
+            self.assertEqual(len(state_active.active_claims), 1)
+
+            # Past lease window (t + 120s): stale claim expires and request reopens!
+            state_expired = mesh_core.load_mesh_state(repo, reference_ms=1700000121000)
+            self.assertEqual(len(state_expired.open_requests), 1)
+            self.assertEqual(len(state_expired.expired_claims), 1)
+
+            # Test in-memory conflict check on agent/bob vs main
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "agent/bob"], check=True, capture_output=True)
+            (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-am", "bob edit"], check=True, capture_output=True)
+
+            clean_check = mesh_core.check_branch_mergeability(repo, "agent/bob", "main")
+            self.assertTrue(clean_check["clean"])
+            self.assertEqual(clean_check["ahead"], 1)
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+            (repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-am", "conflicting main edit"], check=True, capture_output=True)
+
+            conflict_check = mesh_core.check_branch_mergeability(repo, "agent/bob", "main")
+            self.assertFalse(conflict_check["clean"])
+            self.assertIn("app.py", conflict_check["conflicts"])
+
+    def test_mcp_server_jsonrpc_studio_and_invite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "WithGeminiDemo"
+            _init_repo(repo, "arsh-pathan")
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            requests_ndjson = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {"name": "open_colab_studio", "arguments": {"workspace": str(repo)}},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "colab_copy_invite",
+                                "arguments": {"workspace": str(repo), "note": "Help review API"},
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mcp_server.py")],
+                input=requests_ndjson,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
+            )
+            responses = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+            self.assertEqual(len(responses), 5)
+            self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "colabwithgemini-studio")
+            self.assertEqual(responses[1]["result"]["resources"][0]["uri"], "ui://colabwithgemini/studio.html")
+            tool_names = {t["name"] for t in responses[2]["result"]["tools"]}
+            self.assertIn("open_colab_studio", tool_names)
+            self.assertIn("colab_copy_invite", tool_names)
+
+            studio_snap = responses[3]["result"]["structuredContent"]
+            self.assertEqual(studio_snap["agent_id"], "arsh-pathan-agent")
+            self.assertIn("Join my ColabWithGemini", studio_snap["invite_prompt"])
+
+            invite_out = responses[4]["result"]["content"][0]["text"]
+            self.assertIn("Help review API", invite_out)
+
 
 if __name__ == "__main__":
     unittest.main()

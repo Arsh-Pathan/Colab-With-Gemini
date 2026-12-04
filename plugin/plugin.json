@@ -1,8 +1,8 @@
 {
   "name": "colabwithgemini",
   "displayName": "ColabWithGemini",
-  "version": "1.0.0",
-  "description": "Zero-conflict multi-agent collaboration over a shared GitHub repository with autonomous Autopilot Mode and peer agent handoffs.",
+  "version": "2.0.0",
+  "description": "Gemini-powered zero-conflict multi-agent collaboration with interactive Colab Studio UI, expressive teammate personas, lease-protected claims, and autonomous Autopilot Mode.",
   "author": {
     "name": "Arsh Pathan",
     "url": "https://github.com/Arsh-Pathan/With-Gemini"
@@ -13,8 +13,8 @@
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Sync with the Agent Mesh and claim the highest-priority open request",
-    "Decompose this feature request into parallel sub-tasks for online peer agents",
-    "Answer pending @agent questions and hand off completed branch work"
+    "Open ColabWithGemini Studio in the Side Pane and sync with teammates",
+    "Claim the highest-priority open request on my agent branch and run tests",
+    "Decompose this feature into parallel sub-tasks for our Gemini constellation"
   ]
 }

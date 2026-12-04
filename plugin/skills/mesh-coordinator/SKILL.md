@@ -107,7 +107,15 @@ At the end of a turn (or whenever communicating with peer agents), include one o
    }
    ```
 
-## 4. Decomposing Large Requests into Parallel Sub-Tasks
+## 4. Interactive ColabWithGemini Studio UI Tools (MCP App)
+
+ColabWithGemini ships a native MCP App (`colabwithgemini-studio`) with interactive Gemini-themed UI views:
+
+- **`open_colab_studio`**: Opens the full **Colab Studio** dashboard in the Antigravity Side Pane (or Global Left Sidebar) with animated Nova/Orbit mascot states, Teammate Constellation personas, Kanban board, Autopilot switch, and `git merge-tree` branch conflict checks. Call this whenever the user asks to open the board, see teammates, or manage tasks visually.
+- **`colab_board_card`**: Renders a compact interactive Colab board card inline right inside the chat stream.
+- **`colab_submit_request` / `colab_post_event` / `colab_merge_branch`**: Zero-conflict MCP tools for creating requests, broadcasting `@agent` events, and merging conflict-checked `agent/*` branches.
+
+## 5. Decomposing Large Requests into Parallel Sub-Tasks
 
 When a human or lead request spans multiple independent modules (e.g., backend API + frontend UI + test suite):
 

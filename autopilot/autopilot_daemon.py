@@ -30,6 +30,7 @@ if str(REPO_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_SCRIPTS_DIR))
 
 from mesh_core import (  # noqa: E402
+    DEFAULT_CLAIM_TTL_SEC,
     LOCAL_AUTOPILOT_ENABLED,
     LOCAL_AUTOPILOT_STATUS,
     MeshState,
@@ -38,6 +39,7 @@ from mesh_core import (  # noqa: E402
     find_repo_root,
     get_agent_branch,
     get_agent_id,
+    get_agent_persona,
     get_current_branch,
     get_git_user,
     git_commit_and_push_paths,
@@ -136,6 +138,7 @@ class AutopilotDaemon:
             "pid": os.getpid(),
             "git_user": self.git_user,
             "agent_id": self.agent_id,
+            "persona": get_agent_persona(self.git_user),
             "branch": get_current_branch(self.repo_root),
             "target_branch": self.agent_branch,
             "consecutive_turns": self.consecutive_turns,
@@ -248,6 +251,7 @@ class AutopilotDaemon:
             "item_kind": item.kind,
             "branch": self.agent_branch,
             "title": item.title,
+            "lease_ttl_sec": DEFAULT_CLAIM_TTL_SEC,
         }
         claim_path = write_immutable_record(self.dirs["claims"], self.git_user, claim_payload)
         claim_data = json.loads(claim_path.read_text(encoding="utf-8"))

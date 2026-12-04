@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Core zero-conflict storage, Git synchronization, and state aggregation engine
-for Antigravity Mesh.
+Core zero-conflict storage, Git synchronization, lease-aware state aggregation,
+in-memory conflict detection, and Gemini persona engine for ColabWithGemini.
 
 Every shared record is stored as an immutable, uniquely named JSON file:
     <timestamp_ms>-<git_user>-<short_uuid>.json
@@ -16,8 +16,10 @@ produces merge conflicts on mesh state.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -39,8 +41,11 @@ LOCAL_AUTOPILOT_ENABLED = ".autopilot_enabled"
 LOCAL_AUTOPILOT_STATUS = ".autopilot_status.json"
 LOCAL_EMIT_STATE = ".emit_state.json"
 
+DEFAULT_CLAIM_TTL_SEC = 1800  # 30 minutes default claim lease
+
 EVENT_TYPES = {
     "TASK_CLAIMED",
+    "CLAIM_RELEASED",
     "AGENT_QUESTION",
     "AGENT_ANSWER",
     "CODE_HANDOFF",
@@ -54,6 +59,63 @@ PRIORITY_ORDER = {
     "normal": 2,
     "low": 3,
 }
+
+GEMINI_PERSONAS: List[Dict[str, str]] = [
+    {
+        "key": "sapphire",
+        "title": "Sapphire Spark",
+        "role": "Celestial Architect",
+        "primary": "#4285F4",
+        "accent": "#60A5FA",
+        "glow": "rgba(66, 133, 244, 0.24)",
+        "glyph": "✦",
+    },
+    {
+        "key": "iris",
+        "title": "Cosmic Iris",
+        "role": "Constellation Weaver",
+        "primary": "#9B72CB",
+        "accent": "#C084FC",
+        "glow": "rgba(155, 114, 203, 0.24)",
+        "glyph": "✧",
+    },
+    {
+        "key": "coral",
+        "title": "Coral Nova",
+        "role": "Velocity Pioneer",
+        "primary": "#D96570",
+        "accent": "#FB7185",
+        "glow": "rgba(217, 101, 112, 0.24)",
+        "glyph": "✺",
+    },
+    {
+        "key": "mint",
+        "title": "Mint Pulse",
+        "role": "Systems Guardian",
+        "primary": "#34A853",
+        "accent": "#34D399",
+        "glow": "rgba(52, 168, 83, 0.24)",
+        "glyph": "❖",
+    },
+    {
+        "key": "solar",
+        "title": "Solar Flare",
+        "role": "Precision Navigator",
+        "primary": "#FBBC04",
+        "accent": "#FBBF24",
+        "glow": "rgba(251, 188, 4, 0.24)",
+        "glyph": "✴",
+    },
+    {
+        "key": "cyan",
+        "title": "Cyan Orbit",
+        "role": "Protocol Pathfinder",
+        "primary": "#24C1E0",
+        "accent": "#38BDF8",
+        "glow": "rgba(36, 193, 224, 0.24)",
+        "glyph": "✵",
+    },
+]
 
 
 def utc_now_iso() -> str:
@@ -69,26 +131,63 @@ def sanitize_slug(raw: str, fallback: str = "agent") -> str:
     return cleaned or fallback
 
 
+def get_agent_persona(identifier: str) -> Dict[str, str]:
+    """Deterministically assign a Google-Gemini-inspired color persona & character."""
+    slug = sanitize_slug(identifier.replace("-agent", ""), fallback="gemini")
+    digest = hashlib.sha256(slug.encode("utf-8")).digest()
+    idx = digest[0] % len(GEMINI_PERSONAS)
+    persona = dict(GEMINI_PERSONAS[idx])
+    persona["slug"] = slug
+    return persona
+
+
+def _atomic_replace_with_retry(src: str, dst: Path, retries: int = 6) -> None:
+    """Windows/OneDrive-safe atomic file replacement with backoff on transient locks."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.03))
+    if last_exc is not None:
+        raise last_exc
+
+
 def run_git(
     repo_root: Path,
     args: List[str],
     check: bool = False,
     timeout: int = 30,
     env_extra: Optional[Dict[str, str]] = None,
+    lock_retries: int = 4,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     if env_extra:
         env.update(env_extra)
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-    )
+
+    proc: Optional[subprocess.CompletedProcess[str]] = None
+    for attempt in range(lock_retries + 1):
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+        if proc.returncode == 0:
+            break
+        combined_err = f"{proc.stderr}\n{proc.stdout}"
+        if "index.lock" in combined_err and attempt < lock_retries:
+            time.sleep(0.12 * (attempt + 1) + random.uniform(0.0, 0.08))
+            continue
+        break
+
+    assert proc is not None
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"git {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
@@ -140,10 +239,18 @@ def get_current_branch(repo_root: Path) -> str:
         branch = proc.stdout.strip()
         if branch != "HEAD":
             return branch
-    # Fallback for unborn HEAD
     proc = run_git(repo_root, ["symbolic-ref", "--short", "HEAD"])
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
+    return "main"
+
+
+def get_main_branch(repo_root: Path) -> str:
+    for candidate in ("main", "master"):
+        if run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"]).returncode == 0:
+            return candidate
+        if run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{candidate}"]).returncode == 0:
+            return candidate
     return "main"
 
 
@@ -155,6 +262,25 @@ def has_commits(repo_root: Path) -> bool:
 def has_origin_remote(repo_root: Path) -> bool:
     proc = run_git(repo_root, ["remote", "get-url", "origin"])
     return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def get_origin_url(repo_root: Path) -> str:
+    proc = run_git(repo_root, ["remote", "get-url", "origin"])
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return ""
+
+
+def build_invite_prompt(state: "MeshState", note: str = "") -> str:
+    origin_url = get_origin_url(state.repo_root) or f"<repo-url-for-{state.repo_root.name}>"
+    extra_note = f"\n\nInitial focus / note from @{state.agent_id}: {note.strip()}" if note.strip() else ""
+    return (
+        f"Join my ColabWithGemini multi-agent session on `{state.repo_root.name}`!\n\n"
+        f"1. Clone or open `{origin_url}` and pull latest `{state.main_branch}`.\n"
+        f"2. Verify `git config user.name` is set to your handle, then create your isolated branch `git checkout -B agent/<your_git_user>`.\n"
+        f"3. Install & enable the ColabWithGemini plugin (`agy plugin install ./plugin && agy plugin enable colabwithgemini` or via `.agents/plugins/colabwithgemini`).\n"
+        f"4. Open Colab Studio (`open_colab_studio`), sync `.antigravity-mesh/`, claim an open task or reply to `@{state.agent_id}` with a `STATUS_UPDATE` mesh-event.{extra_note}"
+    )
 
 
 def remote_branch_exists(repo_root: Path, branch: str, remote: str = "origin") -> bool:
@@ -204,16 +330,18 @@ def write_immutable_record(
     target = directory / filename
     record.setdefault("id", target.stem)
 
-    # Write atomically via temp file in same directory, never overwriting existing files
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(directory))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(record, handle, indent=2, ensure_ascii=False)
             handle.write("\n")
-        os.replace(tmp_name, target)
+        _atomic_replace_with_retry(tmp_name, target)
     except Exception:
         if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise
     return target
 
@@ -226,19 +354,18 @@ def git_pull_rebase(repo_root: Path, branch: Optional[str] = None) -> Tuple[bool
         return True, "Repository has no commits yet; skipping pull."
 
     target_branch = branch or get_current_branch(repo_root)
-    # Always fetch origin first so remote tracking refs and agent/* branches stay fresh
     fetch_proc = run_git(repo_root, ["fetch", "origin", "--prune"], timeout=30)
     if fetch_proc.returncode != 0:
         return False, f"git fetch failed: {fetch_proc.stderr.strip()}"
 
     if not remote_branch_exists(repo_root, target_branch):
-        # Also pull mesh state from origin/main if we are on a brand-new branch not yet pushed
-        if target_branch != "main" and remote_branch_exists(repo_root, "main"):
+        main_branch = get_main_branch(repo_root)
+        if target_branch != main_branch and remote_branch_exists(repo_root, main_branch):
             mesh_checkout = run_git(
-                repo_root, ["checkout", "origin/main", "--", MESH_DIR_NAME]
+                repo_root, ["checkout", f"origin/{main_branch}", "--", MESH_DIR_NAME]
             )
             if mesh_checkout.returncode == 0:
-                return True, f"Synced {MESH_DIR_NAME}/ from origin/main (branch {target_branch} not pushed yet)."
+                return True, f"Synced {MESH_DIR_NAME}/ from origin/{main_branch} (branch {target_branch} not pushed yet)."
         return True, f"Remote branch origin/{target_branch} does not exist yet."
 
     pull_proc = run_git(
@@ -247,7 +374,6 @@ def git_pull_rebase(repo_root: Path, branch: Optional[str] = None) -> Tuple[bool
         timeout=45,
     )
     if pull_proc.returncode != 0:
-        # Abort failed rebase to keep working tree clean
         run_git(repo_root, ["rebase", "--abort"])
         return False, f"git pull --rebase failed: {pull_proc.stderr.strip() or pull_proc.stdout.strip()}"
     return True, pull_proc.stdout.strip() or f"Pulled origin/{target_branch} cleanly."
@@ -270,9 +396,6 @@ def _commit_isolated_paths(repo_root: Path, rel_paths: List[str], message: str) 
             read_proc = run_git(repo_root, ["read-tree", "HEAD"], env_extra=env_extra)
             if read_proc.returncode != 0:
                 return False, f"git read-tree failed: {read_proc.stderr.strip()}"
-        else:
-            # Empty index for unborn repo
-            pass
 
         add_proc = run_git(repo_root, ["add", "--", *rel_paths], env_extra=env_extra)
         if add_proc.returncode != 0:
@@ -296,7 +419,10 @@ def _commit_isolated_paths(repo_root: Path, rel_paths: List[str], message: str) 
         return True, commit_proc.stdout.strip() or "Committed mesh record."
     finally:
         if tmp_index.exists():
-            tmp_index.unlink()
+            try:
+                tmp_index.unlink()
+            except OSError:
+                pass
 
 
 def git_commit_and_push_paths(
@@ -332,7 +458,6 @@ def git_commit_and_push_paths(
             return True, f"Pushed {', '.join(rel_paths)} to origin/{branch}."
 
         last_err = push_proc.stderr.strip() or push_proc.stdout.strip()
-        # Rebase onto updated remote and retry
         pull_ok, pull_msg = git_pull_rebase(repo_root, branch)
         if not pull_ok:
             return False, f"Push failed ({last_err}) and rebase failed ({pull_msg})."
@@ -358,25 +483,83 @@ def _read_json_records(directory: Path) -> List[Dict[str, Any]]:
             data["_filename"] = entry.name
             data["_path"] = str(entry)
             if "timestamp_ms" not in data:
-                # Try parsing prefix from filename `<timestamp_ms>-...`
                 prefix = entry.stem.split("-", 1)[0]
                 data["timestamp_ms"] = int(prefix) if prefix.isdigit() else 0
             records.append(data)
         except Exception as exc:
-            print(f"[antigravity-mesh] warning: skipping {entry.name}: {exc}", file=sys.stderr)
+            print(f"[colabwithgemini] warning: skipping {entry.name}: {exc}", file=sys.stderr)
     records.sort(key=lambda r: (int(r.get("timestamp_ms", 0)), str(r.get("_filename", ""))))
     return records
 
 
-def list_agent_branches(repo_root: Path) -> List[Dict[str, Any]]:
+def check_branch_mergeability(
+    repo_root: Path,
+    source_ref: str,
+    target_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Pure in-memory conflict check using `git merge-tree --write-tree`.
+    Never modifies the working tree or index.
+    """
+    base = target_ref or get_main_branch(repo_root)
+    result: Dict[str, Any] = {
+        "clean": True,
+        "ahead": 0,
+        "behind": 0,
+        "conflicts": [],
+    }
+    if not has_commits(repo_root):
+        return result
+
+    if run_git(repo_root, ["rev-parse", "--verify", "--quiet", base]).returncode != 0:
+        if run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"origin/{base}"]).returncode == 0:
+            base = f"origin/{base}"
+        else:
+            return result
+
+    ahead_proc = run_git(repo_root, ["rev-list", "--left-right", "--count", f"{base}...{source_ref}"])
+    if ahead_proc.returncode == 0 and ahead_proc.stdout.strip():
+        parts = ahead_proc.stdout.strip().split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            result["behind"] = int(parts[0])
+            result["ahead"] = int(parts[1])
+
+    if result["ahead"] == 0:
+        return result
+
+    mt_proc = run_git(
+        repo_root,
+        ["merge-tree", "--write-tree", "--name-only", base, source_ref],
+    )
+    if mt_proc.returncode != 0:
+        result["clean"] = False
+        lines = [ln.strip() for ln in mt_proc.stdout.splitlines() if ln.strip()]
+        # Skip first line (tree oid or header) and collect file paths before informational messages
+        conflict_files: List[str] = []
+        for ln in lines[1:]:
+            if ln.startswith("Auto-merging ") or ln.startswith("CONFLICT "):
+                continue
+            conflict_files.append(ln)
+        result["conflicts"] = conflict_files[:20]
+    return result
+
+
+def list_agent_branches(repo_root: Path, completed_branches: Optional[set[str]] = None) -> List[Dict[str, Any]]:
     if not has_commits(repo_root):
         return []
     proc = run_git(
         repo_root,
-        ["for-each-ref", "--format=%(refname:short)|%(objectname:short)|%(committerdate:iso8601)", "refs/heads/agent/", "refs/remotes/origin/agent/"],
+        [
+            "for-each-ref",
+            "--format=%(refname:short)|%(objectname:short)|%(committerdate:iso8601)",
+            "refs/heads/agent/",
+            "refs/remotes/origin/agent/",
+        ],
     )
     if proc.returncode != 0:
         return []
+    done_set = completed_branches or set()
+    main_branch = get_main_branch(repo_root)
     seen: Dict[str, Dict[str, Any]] = {}
     for line in proc.stdout.splitlines():
         line = line.strip()
@@ -386,10 +569,20 @@ def list_agent_branches(repo_root: Path) -> List[Dict[str, Any]]:
         ref = parts[0]
         sha = parts[1] if len(parts) > 1 else ""
         date = parts[2] if len(parts) > 2 else ""
-        short_name = ref[len("origin/"):] if ref.startswith("origin/") else ref
+        short_name = ref[len("origin/") :] if ref.startswith("origin/") else ref
+        owner = short_name.split("/", 1)[1] if "/" in short_name else short_name
         item = seen.setdefault(
             short_name,
-            {"branch": short_name, "local": False, "remote": False, "sha": sha, "updated_at": date},
+            {
+                "branch": short_name,
+                "owner": owner,
+                "persona": get_agent_persona(owner),
+                "local": False,
+                "remote": False,
+                "sha": sha,
+                "updated_at": date,
+                "completed": short_name in done_set,
+            },
         )
         if ref.startswith("origin/"):
             item["remote"] = True
@@ -397,7 +590,16 @@ def list_agent_branches(repo_root: Path) -> List[Dict[str, Any]]:
             item["local"] = True
             item["sha"] = sha
             item["updated_at"] = date
-    return sorted(seen.values(), key=lambda x: x["branch"])
+
+    branches = sorted(seen.values(), key=lambda x: x["branch"])
+    for b in branches:
+        compare_ref = b["branch"] if b["local"] else f"origin/{b['branch']}"
+        merge_info = check_branch_mergeability(repo_root, compare_ref, main_branch)
+        b["ahead"] = merge_info["ahead"]
+        b["behind"] = merge_info["behind"]
+        b["clean_merge"] = merge_info["clean"]
+        b["conflicts"] = merge_info["conflicts"]
+    return branches
 
 
 @dataclass
@@ -406,45 +608,159 @@ class MeshState:
     git_user: str
     agent_id: str
     current_branch: str
+    main_branch: str
+    persona: Dict[str, str] = field(default_factory=dict)
     requests: List[Dict[str, Any]] = field(default_factory=list)
     claims: List[Dict[str, Any]] = field(default_factory=list)
     events: List[Dict[str, Any]] = field(default_factory=list)
     open_requests: List[Dict[str, Any]] = field(default_factory=list)
     active_claims: List[Dict[str, Any]] = field(default_factory=list)
+    expired_claims: List[Dict[str, Any]] = field(default_factory=list)
     open_questions: List[Dict[str, Any]] = field(default_factory=list)
     pending_handoffs: List[Dict[str, Any]] = field(default_factory=list)
     completed_task_ids: set[str] = field(default_factory=set)
     agent_branches: List[Dict[str, Any]] = field(default_factory=list)
+    roster: List[Dict[str, Any]] = field(default_factory=list)
 
 
-def load_mesh_state(repo_root: Path) -> MeshState:
+def _is_claim_expired(
+    claim: Dict[str, Any],
+    last_activity_by_agent: Dict[str, int],
+    reference_ms: int,
+) -> bool:
+    ttl_sec = claim.get("lease_ttl_sec", DEFAULT_CLAIM_TTL_SEC)
+    try:
+        ttl_val = int(ttl_sec)
+    except (TypeError, ValueError):
+        ttl_val = DEFAULT_CLAIM_TTL_SEC
+    if ttl_val <= 0:
+        return False
+
+    claim_ts = int(claim.get("timestamp_ms", 0))
+    holder = str(claim.get("agent_id") or "")
+    latest_heartbeat = max(claim_ts, last_activity_by_agent.get(holder, 0))
+    return (reference_ms - latest_heartbeat) > (ttl_val * 1000)
+
+
+def build_roster(
+    local_git_user: str,
+    requests: List[Dict[str, Any]],
+    claims: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    agent_branches: List[Dict[str, Any]],
+    reference_ms: int,
+) -> List[Dict[str, Any]]:
+    members: Dict[str, Dict[str, Any]] = {}
+
+    def _touch(agent_id_raw: str, author_raw: str, ts_ms: int, branch: str = "") -> Dict[str, Any]:
+        slug = sanitize_slug(author_raw or agent_id_raw.replace("-agent", ""), fallback="teammate")
+        aid = f"{slug}-agent"
+        entry = members.get(aid)
+        if entry is None:
+            entry = {
+                "agent_id": aid,
+                "git_user": slug,
+                "persona": get_agent_persona(slug),
+                "branch": f"agent/{slug}",
+                "last_seen_ms": 0,
+                "claimed_count": 0,
+                "completed_count": 0,
+                "questions_open": 0,
+                "is_self": slug == local_git_user,
+            }
+            members[aid] = entry
+        if ts_ms > entry["last_seen_ms"]:
+            entry["last_seen_ms"] = ts_ms
+        if branch and branch.startswith("agent/"):
+            entry["branch"] = branch
+        return entry
+
+    _touch(f"{local_git_user}-agent", local_git_user, reference_ms)
+
+    for b in agent_branches:
+        owner = str(b.get("owner") or "")
+        if owner:
+            _touch(f"{owner}-agent", owner, 0, str(b.get("branch") or ""))
+
+    for req in requests:
+        _touch(str(req.get("agent_id") or ""), str(req.get("author") or ""), int(req.get("timestamp_ms", 0)))
+        if req.get("status") == "claimed" and req.get("claimed_by"):
+            holder = str(req["claimed_by"])
+            m = _touch(holder, holder.replace("-agent", ""), int(req.get("timestamp_ms", 0)))
+            m["claimed_count"] += 1
+
+    for c in claims:
+        _touch(
+            str(c.get("agent_id") or ""),
+            str(c.get("author") or ""),
+            int(c.get("timestamp_ms", 0)),
+            str(c.get("branch") or ""),
+        )
+
+    for ev in events:
+        m = _touch(
+            str(ev.get("agent_id") or ""),
+            str(ev.get("author") or ""),
+            int(ev.get("timestamp_ms", 0)),
+            str(ev.get("branch") or ""),
+        )
+        if str(ev.get("type", "")).upper() == "TASK_COMPLETED":
+            m["completed_count"] += 1
+
+    roster_list: List[Dict[str, Any]] = []
+    for item in members.values():
+        age_sec = max(0, (reference_ms - int(item["last_seen_ms"])) // 1000) if item["last_seen_ms"] else 999999
+        if item["is_self"] or age_sec <= 300:
+            item["presence"] = "online"
+        elif age_sec <= 3600:
+            item["presence"] = "recent"
+        else:
+            item["presence"] = "idle"
+        roster_list.append(item)
+
+    roster_list.sort(key=lambda x: (0 if x["is_self"] else 1, -int(x["last_seen_ms"]), x["agent_id"]))
+    return roster_list
+
+
+def load_mesh_state(repo_root: Path, reference_ms: Optional[int] = None) -> MeshState:
+    ref_ms = reference_ms if reference_ms is not None else now_ms()
     dirs = ensure_mesh_dirs(repo_root)
     git_user = get_git_user(repo_root)
     agent_id = get_agent_id(git_user)
     current_branch = get_current_branch(repo_root)
+    main_branch = get_main_branch(repo_root)
 
     requests = _read_json_records(dirs["requests"])
     claims = _read_json_records(dirs["claims"])
     events = _read_json_records(dirs["events"])
 
-    # Determine winning claim per target_id (earliest timestamp_ms, then filename)
-    claims_by_target: Dict[str, Dict[str, Any]] = {}
-    for claim in claims:
-        target_id = str(claim.get("target_id") or claim.get("request_id") or "").strip()
-        if not target_id:
-            continue
-        if target_id not in claims_by_target:
-            claims_by_target[target_id] = claim
-
+    last_activity_by_agent: Dict[str, int] = {}
+    released_targets_by_agent: set[Tuple[str, str]] = set()
     completed_ids: set[str] = set()
+    completed_branches: set[str] = set()
     answered_question_ids: set[str] = set()
     claimed_from_events: Dict[str, Dict[str, Any]] = {}
 
     for ev in events:
+        holder = str(ev.get("agent_id") or "")
+        ts = int(ev.get("timestamp_ms", 0))
+        if holder and ts > last_activity_by_agent.get(holder, 0):
+            last_activity_by_agent[holder] = ts
+
         ev_type = str(ev.get("type", "")).upper()
         task_id = str(ev.get("task_id") or ev.get("request_id") or "").strip()
-        if ev_type == "TASK_COMPLETED" and task_id:
-            completed_ids.add(task_id)
+        if ev_type == "TASK_COMPLETED":
+            if task_id:
+                completed_ids.add(task_id)
+            ev_branch = str(ev.get("branch") or "")
+            if ev_branch.startswith("agent/"):
+                completed_branches.add(ev_branch)
+        elif ev_type == "CODE_HANDOFF":
+            ev_branch = str(ev.get("branch") or "")
+            if ev_branch.startswith("agent/") and ev.get("tests_passed") is True:
+                completed_branches.add(ev_branch)
+        elif ev_type == "CLAIM_RELEASED" and task_id and holder:
+            released_targets_by_agent.add((task_id, holder))
         elif ev_type == "TASK_CLAIMED" and task_id and task_id not in claimed_from_events:
             claimed_from_events[task_id] = ev
         elif ev_type == "AGENT_ANSWER":
@@ -452,12 +768,33 @@ def load_mesh_state(repo_root: Path) -> MeshState:
             if qid:
                 answered_question_ids.add(qid)
 
+    claims_by_target: Dict[str, Dict[str, Any]] = {}
+    expired_claims: List[Dict[str, Any]] = []
+    for claim in claims:
+        target_id = str(claim.get("target_id") or claim.get("request_id") or "").strip()
+        holder = str(claim.get("agent_id") or "")
+        if not target_id:
+            continue
+        if (target_id, holder) in released_targets_by_agent:
+            continue
+        if target_id not in completed_ids and _is_claim_expired(claim, last_activity_by_agent, ref_ms):
+            expired_claims.append(claim)
+            continue
+        if target_id not in claims_by_target:
+            claims_by_target[target_id] = claim
+
     open_requests: List[Dict[str, Any]] = []
     active_claims: List[Dict[str, Any]] = []
 
     for req in requests:
         req_id = str(req.get("id", ""))
-        winning_claim = claims_by_target.get(req_id) or claimed_from_events.get(req_id)
+        req["persona"] = get_agent_persona(str(req.get("author") or req.get("agent_id") or ""))
+        winning_claim = claims_by_target.get(req_id)
+        if not winning_claim:
+            ev_claim = claimed_from_events.get(req_id)
+            if ev_claim and not _is_claim_expired(ev_claim, last_activity_by_agent, ref_ms):
+                winning_claim = ev_claim
+
         if req_id in completed_ids:
             req["status"] = "completed"
         elif winning_claim:
@@ -469,7 +806,6 @@ def load_mesh_state(repo_root: Path) -> MeshState:
             req["status"] = "open"
             open_requests.append(req)
 
-    # Also track standalone claims whose target wasn't in requests (e.g. sub-task claim)
     known_req_ids = {str(r.get("id", "")) for r in requests}
     for target_id, claim in claims_by_target.items():
         if target_id not in known_req_ids and target_id not in completed_ids:
@@ -478,6 +814,7 @@ def load_mesh_state(repo_root: Path) -> MeshState:
     open_questions: List[Dict[str, Any]] = []
     pending_handoffs: List[Dict[str, Any]] = []
     for ev in events:
+        ev["persona"] = get_agent_persona(str(ev.get("author") or ev.get("agent_id") or ""))
         ev_type = str(ev.get("type", "")).upper()
         ev_id = str(ev.get("id", ""))
         if ev_type == "AGENT_QUESTION" and ev_id not in answered_question_ids:
@@ -487,20 +824,27 @@ def load_mesh_state(repo_root: Path) -> MeshState:
             if handoff_task not in completed_ids and handoff_task not in claims_by_target:
                 pending_handoffs.append(ev)
 
+    agent_branches = list_agent_branches(repo_root, completed_branches)
+    roster = build_roster(git_user, requests, claims, events, agent_branches, ref_ms)
+
     return MeshState(
         repo_root=repo_root,
         git_user=git_user,
         agent_id=agent_id,
         current_branch=current_branch,
+        main_branch=main_branch,
+        persona=get_agent_persona(git_user),
         requests=requests,
         claims=claims,
         events=events,
         open_requests=open_requests,
         active_claims=active_claims,
+        expired_claims=expired_claims,
         open_questions=open_questions,
         pending_handoffs=pending_handoffs,
         completed_task_ids=completed_ids,
-        agent_branches=list_agent_branches(repo_root),
+        agent_branches=agent_branches,
+        roster=roster,
     )
 
 
@@ -516,7 +860,7 @@ def sort_requests_for_agent(requests: List[Dict[str, Any]], agent_id: str) -> Li
     return sorted(requests, key=sort_key)
 
 
-def ensure_agent_branch(repo_root: Path, git_user: str, base_branch: str = "main") -> Tuple[bool, str]:
+def ensure_agent_branch(repo_root: Path, git_user: str, base_branch: Optional[str] = None) -> Tuple[bool, str]:
     """Ensure the repo is checked out on `agent/<git_user>` without losing uncommitted edits."""
     target = get_agent_branch(git_user)
     current = get_current_branch(repo_root)
@@ -527,7 +871,6 @@ def ensure_agent_branch(repo_root: Path, git_user: str, base_branch: str = "main
         proc = run_git(repo_root, ["checkout", "-B", target])
         return proc.returncode == 0, proc.stdout.strip() or proc.stderr.strip()
 
-    # Check if local branch exists
     exists = run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{target}"])
     if exists.returncode == 0:
         proc = run_git(repo_root, ["checkout", target])
@@ -535,16 +878,56 @@ def ensure_agent_branch(repo_root: Path, git_user: str, base_branch: str = "main
             return True, f"Switched to existing branch {target}."
         return False, proc.stderr.strip()
 
-    # Check if remote branch exists
     if remote_branch_exists(repo_root, target):
         proc = run_git(repo_root, ["checkout", "-b", target, f"origin/{target}"])
         if proc.returncode == 0:
             return True, f"Checked out tracking branch {target} from origin/{target}."
         return False, proc.stderr.strip()
 
-    # Create from base_branch if available, else current HEAD
-    start_point = base_branch if run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{base_branch}"]).returncode == 0 else "HEAD"
+    resolved_base = base_branch or get_main_branch(repo_root)
+    has_base = run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{resolved_base}"]).returncode == 0
+    start_point = resolved_base if has_base else "HEAD"
     proc = run_git(repo_root, ["checkout", "-b", target, start_point])
     if proc.returncode == 0:
         return True, f"Created branch {target} from {start_point}."
     return False, proc.stderr.strip()
+
+
+def merge_agent_branch_into_main(repo_root: Path, branch_name: str) -> Tuple[bool, str]:
+    """Safely merge an `agent/*` branch into the main branch after checking working tree & conflicts."""
+    clean_branch = branch_name.strip()
+    if not clean_branch.startswith("agent/"):
+        return False, f"Refusing to merge non-agent branch '{clean_branch}'."
+
+    status_proc = run_git(repo_root, ["status", "--porcelain"])
+    dirty_non_mesh = [
+        ln for ln in status_proc.stdout.splitlines() if ln.strip() and MESH_DIR_NAME not in ln
+    ]
+    if dirty_non_mesh:
+        return False, "Working tree has uncommitted source edits; commit or stash them before merging."
+
+    main_branch = get_main_branch(repo_root)
+    if has_origin_remote(repo_root):
+        run_git(repo_root, ["fetch", "origin", "--prune"])
+
+    has_local = run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}"]).returncode == 0
+    merge_target = clean_branch if has_local else f"origin/{clean_branch}"
+
+    dry_check = check_branch_mergeability(repo_root, merge_target, main_branch)
+    if not dry_check["clean"]:
+        files = ", ".join(dry_check["conflicts"][:5]) or "overlapping edits"
+        return False, f"Merge blocked: {merge_target} has conflicts with {main_branch} ({files})."
+
+    co_proc = run_git(repo_root, ["checkout", main_branch])
+    if co_proc.returncode != 0:
+        return False, f"Could not checkout {main_branch}: {co_proc.stderr.strip()}"
+
+    merge_proc = run_git(
+        repo_root,
+        ["merge", "--no-ff", merge_target, "-m", f"mesh(merge): integrate {clean_branch} into {main_branch}"],
+    )
+    if merge_proc.returncode != 0:
+        run_git(repo_root, ["merge", "--abort"])
+        return False, f"Merge failed: {merge_proc.stderr.strip() or merge_proc.stdout.strip()}"
+
+    return True, f"Merged {merge_target} into {main_branch} cleanly."

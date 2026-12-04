@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-Antigravity Mesh lifecycle hook & CLI synchronization bridge.
+ColabWithGemini lifecycle hook & CLI synchronization bridge (`mesh_sync.py`).
 
 Modes:
   --mode inject   SessionStart hook: pulls remote mesh state, aggregates
-                  chronological events, open requests, active claims, and peer
-                  questions, and prints SessionStart `injectSteps` JSON to stdout.
+                  chronological events, open requests, lease-checked claims,
+                  teammate personas, and peer questions, and outputs both
+                  model context + a sleek `user_markdown` status banner.
   --mode emit     Stop hook: extracts the completed turn from Antigravity's
                   `transcript.jsonl`, parses structured MESH_EVENT blocks or
                   @agent directives, writes immutable event file(s) to
-                  `.antigravity-mesh/events/`, commits, and pushes to GitHub
-                  with automatic `git pull --rebase` retry.
+                  `.antigravity-mesh/events/`, commits, and pushes to GitHub.
   --mode request  Create a new change request in `.antigravity-mesh/requests/`
                   and push immediately.
-  --mode status   Print a human- or JSON-readable mesh summary.
+  --mode status   Print a JSON mesh summary including roster and branch health.
+
+Designed to fail open: hook modes (`inject`, `emit`) always exit 0 and emit
+valid JSON even if Git or network operations encounter transient errors.
 """
 
 from __future__ import annotations
@@ -21,7 +24,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -32,6 +34,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from mesh_core import (  # noqa: E402
+    DEFAULT_CLAIM_TTL_SEC,
     EVENT_TYPES,
     LOCAL_EMIT_STATE,
     MeshState,
@@ -39,6 +42,7 @@ from mesh_core import (  # noqa: E402
     find_repo_root,
     get_agent_branch,
     get_agent_id,
+    get_agent_persona,
     get_git_user,
     git_commit_and_push_paths,
     git_pull_rebase,
@@ -49,8 +53,17 @@ from mesh_core import (  # noqa: E402
 )
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 MESH_EVENT_BLOCK_RE = re.compile(
-    r"```(?:mesh-event|json)\s*\n(\{.*?\})\s*\n```",
+    r"```(?:mesh-event|json)\s*\r?\n(\{.*?\})\s*\r?\n```",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -70,7 +83,7 @@ def read_stdin_payload() -> Dict[str, Any]:
         data = json.loads(raw)
         return data if isinstance(data, dict) else {}
     except Exception as exc:
-        print(f"[antigravity-mesh] warning: failed to parse stdin JSON: {exc}", file=sys.stderr)
+        print(f"[colabwithgemini] warning: failed to parse stdin JSON: {exc}", file=sys.stderr)
         return {}
 
 
@@ -96,14 +109,48 @@ def resolve_repo_root(stdin_payload: Dict[str, Any], explicit_workspace: Optiona
     return find_repo_root(candidates[0] if candidates else Path.cwd())
 
 
+def build_user_banner_markdown(state: MeshState) -> str:
+    """Compact Gemini-styled banner rendered inline for the user on SessionStart."""
+    persona = state.persona or get_agent_persona(state.git_user)
+    glyph = persona.get("glyph", "✦")
+    title = persona.get("title", "Sapphire Spark")
+    online_peers = [m for m in state.roster if not m.get("is_self") and m.get("presence") in ("online", "recent")]
+    peer_str = (
+        ", ".join(f"`@{m['agent_id']}`" for m in online_peers[:4])
+        if online_peers
+        else "solo constellation"
+    )
+    parts = [
+        f"{glyph} **ColabWithGemini** · `{state.agent_id}` (*{title}*) on `{state.current_branch}`",
+        f"**{len(state.open_requests)}** open requests · **{len(state.open_questions)}** peer Qs · **{len(state.active_claims)}** active claims · Peers: {peer_str}",
+    ]
+    return " — ".join(parts)
+
+
 def build_context_markdown(state: MeshState, sync_note: str, max_events: int = 25) -> str:
-    branches_str = ", ".join(f"`{b['branch']}`" for b in state.agent_branches) or "none"
+    persona = state.persona or get_agent_persona(state.git_user)
+    branches_str = (
+        ", ".join(
+            f"`{b['branch']}` (+{b.get('ahead', 0)}{', conflict' if not b.get('clean_merge', True) else ''})"
+            for b in state.agent_branches
+        )
+        or "none"
+    )
+    roster_str = (
+        ", ".join(
+            f"`@{m['agent_id']}` ({m['persona']['title']}, {m['presence']})"
+            for m in state.roster[:8]
+        )
+        or f"`@{state.agent_id}`"
+    )
+
     lines: List[str] = [
-        "# Antigravity Mesh — Multi-Agent Session Context",
+        "# ColabWithGemini — Multi-Agent Session Context",
         "",
-        f"- **Local Identity:** `{state.agent_id}` (git user: `{state.git_user}`)",
+        f"- **Local Identity:** `@{state.agent_id}` (git user: `{state.git_user}`, persona: *{persona.get('title')} — {persona.get('role')}*)",
         f"- **Recommended Isolation Branch:** `{get_agent_branch(state.git_user)}` (current: `{state.current_branch}`)",
         f"- **Sync Status:** {sync_note}",
+        f"- **Teammate Constellation:** {roster_str}",
         f"- **Active `agent/*` Branches:** {branches_str}",
         "",
     ]
@@ -136,13 +183,21 @@ def build_context_markdown(state: MeshState, sync_note: str, max_events: int = 2
     lines.append("")
 
     if state.active_claims:
-        lines.append(f"## Active Task Claims ({len(state.active_claims)})")
+        lines.append(f"## Active Lease-Protected Claims ({len(state.active_claims)})")
         for c in state.active_claims[:15]:
             holder = c.get("agent_id") or c.get("author", "unknown")
             target_id = c.get("target_id") or c.get("request_id") or "unknown"
             branch = c.get("branch", "")
             branch_note = f" on `{branch}`" if branch else ""
             lines.append(f"- `{target_id}` claimed by `@{holder}`{branch_note}")
+        lines.append("")
+
+    if state.expired_claims:
+        lines.append(f"## Expired Stale Claims Reopened ({len(state.expired_claims)})")
+        for ec in state.expired_claims[-5:]:
+            lines.append(
+                f"- `{ec.get('target_id')}` (stale lease from `@{ec.get('agent_id')}` expired; task is open again)"
+            )
         lines.append("")
 
     if state.pending_handoffs:
@@ -172,9 +227,10 @@ def build_context_markdown(state: MeshState, sync_note: str, max_events: int = 2
 
     lines.extend([
         "",
-        "## Protocol Reminder",
+        "## Protocol & Custom UI Tools",
+        "- Call `open_colab_studio` (MCP tool) whenever the user wants the interactive visual Colab Studio board in their Side Pane or Chat!",
         "- Activate skill `mesh-coordinator` before claiming work or handing off tasks.",
-        "- Never modify another agent's files in `.antigravity-mesh/` — always create new immutable JSON files or emit structured `mesh-event` JSON blocks in your final response.",
+        "- Never modify existing files in `.antigravity-mesh/` — always create new immutable JSON files or emit `mesh-event` blocks.",
     ])
     return "\n".join(lines)
 
@@ -200,10 +256,6 @@ def extract_turn_from_transcript(
     transcript_path: Path,
     min_step_index: int = -1,
 ) -> Tuple[int, str, str, List[str]]:
-    """
-    Read Antigravity `transcript.jsonl` and extract the latest completed turn
-    (user prompt, combined assistant text, tool call names, and highest step_index).
-    """
     if not transcript_path.exists():
         return -1, "", "", []
 
@@ -223,7 +275,6 @@ def extract_turn_from_transcript(
     if not entries:
         return -1, "", "", []
 
-    # Locate the latest USER_INPUT entry to scope to the completed turn
     last_user_idx = -1
     for i, entry in enumerate(entries):
         if entry.get("type") == "USER_INPUT" or entry.get("source") == "USER_EXPLICIT":
@@ -258,7 +309,6 @@ def extract_turn_from_transcript(
             if isinstance(content, str) and content.strip():
                 assistant_chunks.append(content.strip())
 
-    # Deduplicate tool names preserving order
     unique_tools = list(dict.fromkeys(tools_used))
     combined_text = "\n\n".join(assistant_chunks).strip()
     return max_step, user_prompt, combined_text, unique_tools
@@ -272,10 +322,6 @@ def parse_structured_events(
     conversation_id: str,
     tools_used: List[str],
 ) -> List[Dict[str, Any]]:
-    """
-    Parse structured `mesh-event` / `json` fenced blocks and `@agent:` lines
-    from assistant output into normalized Antigravity Mesh event payloads.
-    """
     parsed: List[Dict[str, Any]] = []
 
     for match in MESH_EVENT_BLOCK_RE.finditer(text):
@@ -306,6 +352,7 @@ def parse_structured_events(
             "in_reply_to",
             "files_changed",
             "tests_passed",
+            "lease_ttl_sec",
             "subtasks",
             "metadata",
         ):
@@ -316,7 +363,6 @@ def parse_structured_events(
     if parsed:
         return parsed
 
-    # Fallback: parse inline `@peer-agent: ...` directives
     mentions: List[Tuple[str, str]] = []
     for m in AT_AGENT_DIRECTIVE_RE.finditer(text):
         recipient = m.group(1).strip().lstrip("@")
@@ -342,7 +388,6 @@ def parse_structured_events(
             )
         return parsed
 
-    # Final fallback: emit a concise STATUS_UPDATE if the turn actually produced output or tools
     if text or tools_used:
         snippet = (text.splitlines()[0] if text else f"Ran tools: {', '.join(tools_used)}")[:240]
         parsed.append(
@@ -371,16 +416,20 @@ def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run
     else:
         ok, sync_note = git_pull_rebase(repo_root)
         if not ok:
-            print(f"[antigravity-mesh] warning: {sync_note}", file=sys.stderr)
+            print(f"[colabwithgemini] warning: {sync_note}", file=sys.stderr)
 
     state = load_mesh_state(repo_root)
     context_md = build_context_markdown(state, sync_note)
+    banner_md = build_user_banner_markdown(state)
 
     output = {
         "injectSteps": [
             {
                 "systemMessage": {
                     "systemMessage": context_md,
+                    "metadata": {
+                        "user_markdown": banner_md,
+                    },
                 }
             }
         ]
@@ -394,7 +443,6 @@ def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: 
     repo_root = resolve_repo_root(stdin_payload, workspace)
     dirs = ensure_mesh_dirs(repo_root)
 
-    # Avoid emitting duplicate/empty continuation loops
     conversation_id = str(stdin_payload.get("conversationId") or "cli-session")
     transcript_raw = stdin_payload.get("transcriptPath")
     transcript_path = Path(transcript_raw) if isinstance(transcript_raw, str) and transcript_raw else None
@@ -462,7 +510,7 @@ def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: 
                 commit_message=f"mesh({summary_label.lower()}): {agent_id} emitted {len(written_paths)} event(s)",
             )
             if not ok:
-                print(f"[antigravity-mesh] emit push warning: {msg}", file=sys.stderr)
+                print(f"[colabwithgemini] emit push warning: {msg}", file=sys.stderr)
 
     sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
     sys.stdout.flush()
@@ -488,6 +536,7 @@ def mode_request(
         "target_agent": target_agent.strip().lstrip("@") or "all",
         "priority": priority.lower(),
         "author": git_user,
+        "lease_ttl_sec": DEFAULT_CLAIM_TTL_SEC,
     }
     req_path = write_immutable_record(dirs["requests"], git_user, payload)
     pushed_msg = "Dry-run (not committed)."
@@ -498,7 +547,7 @@ def mode_request(
             commit_message=f"mesh(request): {payload['title'][:60]}",
         )
         if not ok:
-            print(f"[antigravity-mesh] request push warning: {pushed_msg}", file=sys.stderr)
+            print(f"[colabwithgemini] request push warning: {pushed_msg}", file=sys.stderr)
 
     sys.stdout.write(
         json.dumps(
@@ -521,12 +570,16 @@ def mode_status(workspace: Optional[str]) -> int:
         "repo_root": str(state.repo_root),
         "git_user": state.git_user,
         "agent_id": state.agent_id,
+        "persona": state.persona,
         "current_branch": state.current_branch,
+        "main_branch": state.main_branch,
         "open_requests": len(state.open_requests),
         "active_claims": len(state.active_claims),
+        "expired_claims": len(state.expired_claims),
         "open_questions": len(state.open_questions),
         "pending_handoffs": len(state.pending_handoffs),
         "total_events": len(state.events),
+        "roster": state.roster,
         "agent_branches": state.agent_branches,
     }
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
@@ -534,7 +587,8 @@ def mode_status(workspace: Optional[str]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Antigravity Mesh synchronization CLI & hook handler")
+    _configure_utf8_stdio()
+    parser = argparse.ArgumentParser(description="ColabWithGemini synchronization CLI & hook handler")
     parser.add_argument(
         "--mode",
         required=True,
@@ -554,25 +608,35 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.mode == "inject":
-        return mode_inject(read_stdin_payload(), args.workspace, args.dry_run)
-    if args.mode == "emit":
-        return mode_emit(read_stdin_payload(), args.workspace, args.dry_run)
-    if args.mode == "request":
-        if not (args.title or args.description):
-            print("Error: --title or --description is required for --mode request", file=sys.stderr)
-            return 2
-        return mode_request(
-            args.workspace,
-            args.title,
-            args.description,
-            args.target,
-            args.priority,
-            args.dry_run,
-        )
-    if args.mode == "status":
-        return mode_status(args.workspace)
-    return 1
+    try:
+        if args.mode == "inject":
+            return mode_inject(read_stdin_payload(), args.workspace, args.dry_run)
+        if args.mode == "emit":
+            return mode_emit(read_stdin_payload(), args.workspace, args.dry_run)
+        if args.mode == "request":
+            if not (args.title or args.description):
+                print("Error: --title or --description is required for --mode request", file=sys.stderr)
+                return 2
+            return mode_request(
+                args.workspace,
+                args.title,
+                args.description,
+                args.target,
+                args.priority,
+                args.dry_run,
+            )
+        if args.mode == "status":
+            return mode_status(args.workspace)
+        return 1
+    except Exception as exc:
+        print(f"[colabwithgemini] fail-open error in mode={args.mode}: {exc}", file=sys.stderr)
+        if args.mode == "inject":
+            sys.stdout.write(json.dumps({"injectSteps": []}) + "\n")
+            return 0
+        if args.mode == "emit":
+            sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+            return 0
+        return 1
 
 
 if __name__ == "__main__":
