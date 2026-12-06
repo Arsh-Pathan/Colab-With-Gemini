@@ -36,7 +36,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
         case 'sync': {
           const res = await this.store.syncWithRemote();
           if (!res.ok) {
-            vscode.window.showWarningMessage(`ColabWithGemini Sync: ${res.message}`);
+            vscode.window.showWarningMessage(`Colab With Gemini Sync: ${res.message}`);
           }
           await this.refresh(res.message);
           break;
@@ -46,7 +46,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
           const note = String(msg.note ?? '').trim();
           const text = note ? `${snap.invitePrompt}\n\nNote from @${snap.agentId}: ${note}` : snap.invitePrompt;
           await vscode.env.clipboard.writeText(text);
-          vscode.window.showInformationMessage('ColabWithGemini teammate invite prompt copied to clipboard.');
+          vscode.window.showInformationMessage('Colab With Gemini teammate invite prompt copied to clipboard.');
           await this.refresh('Invite prompt copied to clipboard');
           break;
         }
@@ -66,7 +66,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
           }
           const res = await this.store.submitChangeRequest(title, description, targetAgent, priority);
           if (!res.ok) {
-            vscode.window.showWarningMessage(`ColabWithGemini Request: ${res.message}`);
+            vscode.window.showWarningMessage(`Colab With Gemini Request: ${res.message}`);
           }
           await this.refresh(res.message);
           break;
@@ -80,7 +80,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
           }
           const res = await this.store.submitPeerQuestion(title || description, description, targetAgent);
           if (!res.ok) {
-            vscode.window.showWarningMessage(`ColabWithGemini Question: ${res.message}`);
+            vscode.window.showWarningMessage(`Colab With Gemini Question: ${res.message}`);
           }
           await this.refresh(res.message);
           break;
@@ -145,31 +145,36 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
 <meta charset="UTF-8" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>ColabWithGemini</title>
+<title>Colab With Gemini</title>
 <style>
   :root {
-    --ag-bg: var(--vscode-sideBar-background, #131314);
-    --ag-card: var(--vscode-editor-background, #1a1b1e);
-    --ag-fg: var(--vscode-foreground, #e3e3e3);
-    --ag-fg-muted: var(--vscode-descriptionForeground, #8e918f);
+    --ag-bg: var(--vscode-sideBar-background, #0e0e10);
+    --ag-surface: #161618;
+    --ag-card: var(--vscode-editor-background, #1b1b1e);
+    --ag-fg: var(--vscode-foreground, #e4e4e7);
+    --ag-fg-2: #b4b6bc;
+    --ag-fg-muted: var(--vscode-descriptionForeground, #7d8088);
     --ag-line: var(--vscode-panel-border, rgba(255,255,255,0.08));
-    --ag-fill: rgba(255,255,255,0.06);
-    --ag-field: var(--vscode-input-background, rgba(255,255,255,0.045));
+    --ag-line-strong: rgba(255,255,255,0.16);
+    --ag-hover: rgba(255,255,255,0.05);
+    --ag-fill: rgba(255,255,255,0.07);
     --ag-accent: #a8c7fa;
-    --ag-success: #7aae66;
-    --ag-warning: #cab43e;
-    --ag-error: #d96570;
-    --r-sm: 4px;
-    --r-md: 6px;
-    --r-lg: 8px;
+    --ag-send-bg: #f3c499;
+    --ag-send-fg: #141416;
+    --ag-success: #68c179;
+    --ag-warning: #d8b554;
+    --ag-error: #e06c75;
+    --r-sm: 5px;
+    --r-md: 8px;
+    --r-lg: 10px;
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.14) transparent; }
   body {
     margin: 0;
     padding: 0;
     font-family: var(--vscode-font-family, "Google Sans", system-ui, sans-serif);
     font-size: 12.5px;
-    line-height: 1.45;
+    line-height: 1.5;
     color: var(--ag-fg);
     background: var(--ag-bg);
     display: flex;
@@ -177,12 +182,14 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     height: 100vh;
     overflow: hidden;
   }
+  button { cursor: pointer; font: inherit; color: inherit; }
   code {
     font-family: var(--vscode-editor-font-family, monospace);
     font-size: 11px;
     padding: 1px 4px;
     border-radius: var(--r-sm);
     background: var(--ag-fill);
+    color: var(--ag-fg-2);
   }
   .header {
     padding: 10px 12px 0;
@@ -196,33 +203,11 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     gap: 8px;
   }
   .brand { display: flex; align-items: center; gap: 7px; min-width: 0; }
-  .brand-title { font-weight: 600; font-size: 13px; }
+  .brand-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sub-meta { font-size: 11px; color: var(--ag-fg-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  .ap-strip {
-    margin-top: 8px;
-    padding: 6px 9px;
-    border-radius: var(--r-md);
-    background: var(--ag-card);
-    border: 1px solid var(--ag-line);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .pip { width: 6px; height: 6px; border-radius: 50%; background: #636769; display: inline-block; }
-  .pip.ok { background: var(--ag-success); }
-  .pip.warn { background: var(--ag-warning); }
-  .pip.err { background: var(--ag-error); }
-
-  .switch { position: relative; width: 24px; height: 14px; display: inline-block; }
-  .switch input { opacity: 0; width: 0; height: 0; }
-  .slider { position: absolute; inset: 0; border-radius: 999px; background: rgba(142,145,143,0.35); cursor: pointer; transition: .15s; }
-  .slider::before { content: ""; position: absolute; width: 10px; height: 10px; left: 2px; top: 2px; background: var(--ag-bg); border-radius: 50%; transition: .15s; }
-  input:checked + .slider { background: var(--ag-fg); }
-  input:checked + .slider::before { transform: translateX(10px); }
-
-  .tabs { display: flex; gap: 14px; margin-top: 8px; }
+  .tabs { display: flex; gap: 14px; margin-top: 8px; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab {
     position: relative;
     height: 30px;
@@ -232,36 +217,29 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     color: var(--ag-fg-muted);
     font-size: 12px;
     font-weight: 500;
-    cursor: pointer;
   }
+  .tab:hover { color: var(--ag-fg); }
   .tab.active { color: var(--ag-fg); }
   .tab.active::after {
     content: "";
     position: absolute;
-    left: 0; right: 0; bottom: -1px;
+    left: 0; right: 0; bottom: 0;
     height: 2px;
     background: var(--ag-fg);
   }
 
-  .btn, .btn-primary {
+  .btn {
     height: 26px;
     padding: 0 9px;
     border-radius: var(--r-md);
     font-size: 11.5px;
     font-weight: 500;
-    cursor: pointer;
     border: 1px solid var(--ag-line);
-    background: var(--ag-card);
-    color: var(--ag-fg);
+    background: var(--ag-surface);
+    color: var(--ag-fg-2);
   }
-  .btn:hover:not(:disabled) { background: var(--ag-fill); }
-  .btn-primary {
-    background: #e3e3e3;
-    color: #131314;
-    border-color: transparent;
-    font-weight: 600;
-  }
-  .btn:disabled, .btn-primary:disabled { opacity: 0.4; cursor: default; }
+  .btn:hover:not(:disabled) { background: var(--ag-card); border-color: var(--ag-line-strong); color: var(--ag-fg); }
+  .btn:disabled { opacity: 0.4; cursor: default; }
 
   .viewport {
     flex: 1;
@@ -269,54 +247,144 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 10px;
   }
-  .seg-row { display: flex; gap: 4px; margin-bottom: 2px; }
+  .seg-row { display: flex; gap: 3px; }
   .seg {
     height: 22px;
     padding: 0 8px;
-    border-radius: var(--r-sm);
+    border-radius: 6px;
     border: 1px solid var(--ag-line);
     background: transparent;
     color: var(--ag-fg-muted);
     font-size: 11px;
-    cursor: pointer;
   }
   .seg.active { background: var(--ag-fill); color: var(--ag-fg); }
 
-  .card {
-    background: var(--ag-card);
-    border: 1px solid var(--ag-line);
-    border-radius: var(--r-lg);
-    padding: 9px 10px;
+  .turn {
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--ag-line);
   }
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; margin-bottom: 4px; }
-  .kind { font-family: monospace; font-size: 10px; padding: 1px 5px; border-radius: var(--r-sm); background: var(--ag-fill); color: var(--ag-fg-muted); }
-  .body { font-size: 12px; color: var(--ag-fg); white-space: pre-wrap; word-break: break-word; }
+  .turn:last-child { border-bottom: 0; }
+  .turn-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; margin-bottom: 4px; }
+  .kind { font-family: monospace; font-size: 10px; padding: 1px 6px; border-radius: 5px; background: var(--ag-surface); border: 1px solid var(--ag-line); color: var(--ag-fg-muted); }
+  .body { font-size: 12px; color: var(--ag-fg-2); white-space: pre-wrap; word-break: break-word; }
   .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; align-items: center; }
   .tag { font-size: 10.5px; padding: 1px 5px; border-radius: var(--r-sm); background: var(--ag-fill); color: var(--ag-fg-muted); }
   .tag.ok { color: var(--ag-success); }
   .tag.err { color: var(--ag-error); }
 
-  .composer {
-    border-top: 1px solid var(--ag-line);
-    padding: 9px 12px;
+  .surface-card {
+    background: var(--ag-surface);
+    border: 1px solid var(--ag-line);
+    border-radius: var(--r-lg);
+    padding: 9px 10px;
+  }
+
+  /* Antigravity-style 18px rounded pill bottom composer */
+  .composer-wrap {
+    padding: 6px 10px 10px;
     background: var(--ag-bg);
+    flex: none;
+  }
+  .composer-pill {
+    background: var(--ag-card);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 18px;
+    padding: 9px 10px 8px 12px;
+    box-shadow: 0 4px 18px rgba(0,0,0,0.35);
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  input[type="text"], textarea, select {
+  .composer-pill:focus-within { border-color: rgba(255,255,255,0.26); }
+  .composer-textarea {
     width: 100%;
-    background: var(--ag-field);
+    border: 0;
+    background: transparent;
     color: var(--ag-fg);
-    border: 1px solid var(--ag-line);
-    border-radius: var(--r-md);
-    padding: 5px 8px;
     font: inherit;
-    font-size: 12px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    resize: none;
+    min-height: 34px;
+    max-height: 84px;
+    padding: 0;
   }
-  textarea { resize: vertical; min-height: 42px; max-height: 90px; }
+  .composer-textarea::placeholder { color: var(--ag-fg-muted); }
+  .composer-textarea:focus { outline: none; }
+
+  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+  .bar-left, .bar-right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .bar-icon-btn {
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ag-fg-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+  }
+  .bar-icon-btn:hover { background: var(--ag-hover); color: var(--ag-fg); }
+  .bar-select-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 5px;
+    border-radius: 6px;
+  }
+  .bar-select-wrap:hover { background: var(--ag-hover); }
+  .bar-select {
+    appearance: none;
+    -webkit-appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--ag-fg);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    max-width: 112px;
+    cursor: pointer;
+  }
+  .bar-select.muted { color: var(--ag-fg-muted); max-width: 64px; }
+  .bar-select:focus { outline: none; }
+  .bar-select option { background: var(--ag-card); color: var(--ag-fg); }
+
+  .turbo-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ag-fg-muted);
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .turbo-btn:hover { background: var(--ag-hover); color: var(--ag-fg); }
+  .turbo-btn.on { color: var(--ag-fg); }
+
+  .circle-send {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 0;
+    background: rgba(255,255,255,0.14);
+    color: var(--ag-fg-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .circle-send.ready, .circle-send:hover {
+    background: var(--ag-send-bg);
+    color: var(--ag-send-fg);
+  }
   .toast { font-size: 11px; color: var(--ag-fg-muted); padding: 4px 12px 0; }
 </style>
 </head>
@@ -324,9 +392,17 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
   <div class="header">
     <div class="header-row">
       <div class="brand">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-          <path d="M10 2.5C10 7.2 7.2 10 2.5 10C7.2 10 10 12.8 10 17.5C10 12.8 12.8 10 17.5 10C12.8 10 10 7.2 10 2.5Z" fill="#4285F4"/>
-          <path d="M17.5 12.5C17.5 15 16 16.5 13.5 16.5C16 16.5 17.5 18 17.5 20.5C17.5 18 19 16.5 21.5 16.5C19 16.5 17.5 15 17.5 12.5Z" fill="#A8C7FA"/>
+        <svg width="16" height="16" viewBox="0 0 256 256" fill="none">
+          <defs>
+            <linearGradient id="sg1" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#4285F4"/><stop offset="50%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#EC4899"/>
+            </linearGradient>
+            <linearGradient id="sg2" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#34D399"/>
+            </linearGradient>
+          </defs>
+          <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#sg1)"/>
+          <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#sg2)"/>
         </svg>
         <span class="brand-title">Colab With Gemini</span>
       </div>
@@ -336,18 +412,6 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
       </div>
     </div>
     <div class="sub-meta" id="identityLine">Loading...</div>
-
-    <div class="ap-strip">
-      <div style="display:flex;align-items:center;gap:6px;font-size:11.5px">
-        <span class="pip" id="apDot"></span>
-        <span id="apState" style="font-weight:500">Stopped</span>
-        <span id="apMeta" style="color:var(--ag-fg-muted);font-size:10.5px"></span>
-      </div>
-      <label class="switch" title="Toggle Autonomous Autopilot Mode">
-        <input type="checkbox" id="apToggle" />
-        <span class="slider"></span>
-      </label>
-    </div>
 
     <div class="tabs">
       <button class="tab active" data-tab="feed">Activity</button>
@@ -360,24 +424,46 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
   <div class="toast" id="toastMsg" style="display:none"></div>
   <div class="viewport" id="viewport"></div>
 
-  <form class="composer" id="composerForm">
-    <div class="seg-row">
-      <button type="button" class="seg active" data-mode="request">Request</button>
-      <button type="button" class="seg" data-mode="question">Question</button>
-    </div>
-    <input type="text" id="cTitle" placeholder="Summary title..." required />
-    <textarea id="cDesc" placeholder="Details or context..."></textarea>
-    <div style="display:flex;gap:5px">
-      <select id="cTarget"><option value="all">@all</option></select>
-      <select id="cPrio" style="max-width:90px">
-        <option value="normal">Normal</option>
-        <option value="high">High</option>
-        <option value="critical">Critical</option>
-        <option value="low">Low</option>
-      </select>
-      <button type="submit" class="btn-primary" id="cSubmit">Submit</button>
-    </div>
-  </form>
+  <div class="composer-wrap">
+    <form class="composer-pill" id="composerForm">
+      <textarea id="cInput" class="composer-textarea" rows="2" placeholder="Describe a feature request, @ to mention, Enter to send"></textarea>
+      <div class="composer-bar">
+        <div class="bar-left">
+          <button type="button" class="bar-icon-btn" id="modeToggleBtn" title="Switch Request / Question">+</button>
+          <div class="bar-select-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="g4v" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#EA4335"/><stop offset="34%" stop-color="#FBBC04"/><stop offset="68%" stop-color="#34A853"/><stop offset="100%" stop-color="#4285F4"/>
+                </linearGradient>
+              </defs>
+              <path d="M12 2C12 7.5 7.5 12 2 12C7.5 12 12 16.5 12 22C12 16.5 16.5 12 22 12C16.5 12 12 7.5 12 2Z" fill="url(#g4v)"/>
+            </svg>
+            <select id="cTarget" class="bar-select"><option value="all">Request · @all</option></select>
+          </div>
+          <select id="cPrio" class="bar-select muted" title="Priority">
+            <option value="normal">Normal</option>
+            <option value="high">High</option>
+            <option value="critical">Critical</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+        <div class="bar-right">
+          <button type="button" class="turbo-btn" id="apToggleBtn" title="Toggle Autopilot Mode">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M8 2.2 3.2 4.2v3.6c0 3 2 5.2 4.8 6 2.8-.8 4.8-3 4.8-6V4.2L8 2.2Z"/>
+            </svg>
+            <span id="apStateLabel">Manual</span>
+          </button>
+          <button type="submit" class="circle-send" id="cSubmit" title="Submit (Enter)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
 
 <script nonce="${nonce}">
 (function () {
@@ -400,21 +486,24 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     return new Date(ms).toLocaleDateString();
   }
 
+  function updateTargetSelect() {
+    if (!snap) return;
+    const sel = document.getElementById('cTarget');
+    const prev = sel.value;
+    const prefix = mode === 'request' ? 'Request' : 'Question';
+    sel.innerHTML = '<option value="all">' + prefix + ' · @all</option>' +
+      snap.roster.map(r => '<option value="' + esc(r.agentId) + '">' + prefix + ' · @' + esc(r.agentId) + '</option>').join('');
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  }
+
   function render() {
     if (!snap) return;
     document.getElementById('identityLine').textContent = '@' + snap.agentId + ' · ' + snap.currentBranch;
     const ap = snap.autopilot;
-    document.getElementById('apToggle').checked = Boolean(ap.enabled);
-    document.getElementById('apState').textContent = ap.state;
-    const pipCls = ap.state === 'Stopped' ? '' : ap.state === 'Paused' ? 'err' : ap.state === 'Waiting on Peer Agent' ? 'warn' : 'ok';
-    document.getElementById('apDot').className = 'pip ' + pipCls;
-    document.getElementById('apMeta').textContent = '(' + ap.consecutiveTurns + '/' + ap.maxTurns + ')';
-
-    const sel = document.getElementById('cTarget');
-    const prev = sel.value;
-    sel.innerHTML = '<option value="all">@all</option>' +
-      snap.roster.map(r => '<option value="' + esc(r.agentId) + '">@' + esc(r.agentId) + '</option>').join('');
-    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+    const apBtn = document.getElementById('apToggleBtn');
+    apBtn.classList.toggle('on', Boolean(ap.enabled));
+    document.getElementById('apStateLabel').textContent = ap.enabled ? (ap.state === 'Stopped' ? 'Autopilot' : ap.state) : 'Manual';
+    updateTargetSelect();
 
     const vp = document.getElementById('viewport');
     if (tab === 'feed') {
@@ -434,8 +523,8 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
         ? '<div style="text-align:center;color:var(--ag-fg-muted);padding:28px 8px">No activity yet.</div>'
         : items.map(i => {
             const files = (i.filesChanged || []).map(f => '<button class="seg" data-file="' + esc(f) + '">' + esc(f) + '</button>').join('');
-            return '<div class="card">' +
-              '<div class="card-head">' +
+            return '<div class="turn">' +
+              '<div class="turn-head">' +
                 '<span><strong>@' + esc(i.agentId) + '</strong> &rarr; @' + esc(i.to || 'all') + '</span>' +
                 '<span class="kind">' + esc(i.type) + '</span>' +
               '</div>' +
@@ -456,12 +545,12 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
         return '<div style="font-weight:600;font-size:11.5px;color:var(--ag-fg-muted);margin-top:4px">' + lbl + ' (' + list.length + ')</div>' +
           (list.length === 0
             ? '<div style="color:var(--ag-fg-muted);font-size:11px">Empty</div>'
-            : list.map(r => '<div class="card"><div style="font-weight:600">' + esc(r.title) + '</div><div class="tags"><span class="tag">' + esc(r.priority || 'normal') + '</span><span class="tag">@' + esc(r.claimedBy || r.agentId) + '</span></div></div>').join(''));
+            : list.map(r => '<div class="surface-card"><div style="font-weight:600">' + esc(r.title) + '</div><div class="tags"><span class="tag">' + esc(r.priority || 'normal') + '</span><span class="tag">@' + esc(r.claimedBy || r.agentId) + '</span></div></div>').join(''));
       }).join('');
     } else if (tab === 'roster') {
       vp.innerHTML = snap.roster.map(m =>
-        '<div class="card">' +
-          '<div class="card-head"><strong>@' + esc(m.agentId) + (m.isSelf ? ' (you)' : '') + '</strong><span class="tag ' + (m.presence === 'online' ? 'ok' : '') + '">' + esc(m.presence) + '</span></div>' +
+        '<div class="surface-card">' +
+          '<div class="turn-head"><strong>@' + esc(m.agentId) + (m.isSelf ? ' (you)' : '') + '</strong><span class="tag ' + (m.presence === 'online' ? 'ok' : '') + '">' + esc(m.presence) + '</span></div>' +
           '<div class="tags"><code>' + esc(m.branch) + '</code><span class="tag">' + m.claimedCount + ' active</span><span class="tag ok">' + m.completedCount + ' done</span></div>' +
         '</div>'
       ).join('');
@@ -469,8 +558,8 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
       vp.innerHTML = snap.agentBranches.length === 0
         ? '<div style="text-align:center;color:var(--ag-fg-muted);padding:28px 8px">No agent/* branches.</div>'
         : snap.agentBranches.map(b =>
-            '<div class="card">' +
-              '<div class="card-head"><code>' + esc(b.branch) + '</code><button class="btn" data-merge="' + esc(b.branch) + '" ' + (!b.cleanMerge || b.aheadCount === 0 ? 'disabled' : '') + '>Merge</button></div>' +
+            '<div class="surface-card">' +
+              '<div class="turn-head"><code>' + esc(b.branch) + '</code><button class="btn" data-merge="' + esc(b.branch) + '" ' + (!b.cleanMerge || b.aheadCount === 0 ? 'disabled' : '') + '>Merge</button></div>' +
               '<div class="tags"><span class="tag">+' + b.aheadCount + ' / -' + b.behindCount + '</span>' +
               (b.cleanMerge ? '<span class="tag ok">clean merge</span>' : '<span class="tag err">conflict</span>') + '</div>' +
             '</div>'
@@ -482,34 +571,54 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     vp.querySelectorAll('[data-merge]').forEach(b => b.addEventListener('click', () => vscode.postMessage({ type: 'mergeBranch', branch: b.dataset.merge })));
   }
 
+  function submitForm() {
+    const inp = document.getElementById('cInput');
+    const raw = inp.value.trim();
+    if (!raw) return;
+    const title = raw.split(/\\r?\\n/)[0].trim();
+    vscode.postMessage({
+      type: mode === 'request' ? 'submitRequest' : 'submitQuestion',
+      title,
+      description: raw,
+      targetAgent: document.getElementById('cTarget').value,
+      priority: document.getElementById('cPrio').value,
+    });
+    inp.value = '';
+    document.getElementById('cSubmit').classList.remove('ready');
+  }
+
   document.getElementById('syncBtn').addEventListener('click', () => vscode.postMessage({ type: 'sync' }));
   document.getElementById('inviteBtn').addEventListener('click', () => vscode.postMessage({ type: 'copyInvite' }));
-  document.getElementById('apToggle').addEventListener('change', (e) => vscode.postMessage({ type: 'toggleAutopilot', enabled: e.target.checked }));
+  document.getElementById('apToggleBtn').addEventListener('click', () => {
+    if (!snap) return;
+    vscode.postMessage({ type: 'toggleAutopilot', enabled: !snap.autopilot.enabled });
+  });
+  document.getElementById('modeToggleBtn').addEventListener('click', () => {
+    mode = mode === 'request' ? 'question' : 'request';
+    document.getElementById('cPrio').style.display = mode === 'request' ? '' : 'none';
+    document.getElementById('cInput').placeholder = mode === 'request'
+      ? 'Describe a feature request, @ to mention, Enter to send'
+      : 'Ask @agent a question, Enter to send';
+    updateTargetSelect();
+  });
+  document.getElementById('cInput').addEventListener('input', (e) => {
+    document.getElementById('cSubmit').classList.toggle('ready', Boolean(e.target.value.trim()));
+  });
+  document.getElementById('cInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submitForm();
+    }
+  });
   document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => {
     document.querySelectorAll('[data-tab]').forEach(x => x.classList.remove('active'));
     b.classList.add('active');
     tab = b.dataset.tab;
     render();
   }));
-  document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
-    mode = b.dataset.mode;
-    document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('active', x.dataset.mode === mode));
-    document.getElementById('cPrio').style.display = mode === 'request' ? '' : 'none';
-  }));
   document.getElementById('composerForm').addEventListener('submit', (e) => {
     e.preventDefault();
-    const title = document.getElementById('cTitle').value.trim();
-    const description = document.getElementById('cDesc').value.trim();
-    if (!title && !description) return;
-    vscode.postMessage({
-      type: mode === 'request' ? 'submitRequest' : 'submitQuestion',
-      title,
-      description: description || title,
-      targetAgent: document.getElementById('cTarget').value,
-      priority: document.getElementById('cPrio').value,
-    });
-    document.getElementById('cTitle').value = '';
-    document.getElementById('cDesc').value = '';
+    submitForm();
   });
   window.addEventListener('message', (ev) => {
     if (ev.data.type === 'snapshot') {
