@@ -283,6 +283,17 @@ function renderAvatar(handle: string, persona?: Persona): string {
   </span>`;
 }
 
+function stripMarkdown(raw: string): string {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function highlightMentions(text: string): string {
   return esc(text).replace(/(^|\s)(@[a-zA-Z0-9_-]+)/g, '$1<span class="mention-tag">$2</span>');
 }
@@ -940,7 +951,7 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
                 <span><strong>@${esc(item.agent_id)}</strong> → @${esc(item.to || 'all')}</span>
                 <span>${esc(formatTime(item.timestamp_ms, item.created_at))}</span>
               </div>
-              <div class="mesh-mini-msg">${esc(item.title || item.message || item.summary)}</div>
+              <div class="mesh-mini-msg">${esc(stripMarkdown(item.title || item.message || item.summary))}</div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                 <span class="tiny-badge">${esc(item.type.replace(/_/g, ' '))}</span>
                 <div style="display:flex;gap:4px">
@@ -1011,7 +1022,7 @@ function renderRightTasksTab(s: StudioSnapshot): string {
         <span>@${esc(c.claimed_by || c.author || 'team')}</span>
       </div>
       <div style="font-size:12.5px;font-weight:600;color:var(--ag-fg)">${esc(c.title)}</div>
-      ${c.description && c.description !== c.title ? `<div class="mesh-mini-msg">${esc(c.description)}</div>` : ''}
+      ${c.description && c.description !== c.title ? `<div class="mesh-mini-msg">${esc(stripMarkdown(c.description))}</div>` : ''}
       <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px">
         <span class="tiny-badge ${statusLabel === 'Completed' ? 'ok' : ''}">${esc(statusLabel)}</span>
         ${
@@ -1036,7 +1047,7 @@ function renderRightTasksTab(s: StudioSnapshot): string {
       .map(
         (q) => `<div class="mesh-mini-item">
           <div class="mesh-mini-head"><span>@${esc(q.agent_id)} → @${esc(q.to)}</span><span class="tiny-badge warn">question</span></div>
-          <div class="mesh-mini-msg">${esc(q.message || q.summary)}</div>
+          <div class="mesh-mini-msg">${esc(stripMarkdown(q.message || q.summary))}</div>
           <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Answer peer question ${q.id} from @${q.agent_id}: "${q.message}" and emit an AGENT_ANSWER mesh-event.`)}">Answer in Chat</button>
         </div>`,
       )
@@ -1151,7 +1162,7 @@ function renderApp(): void {
         <header class="ag-topbar">
           <div class="topbar-left">
             ${ICONS.colabBrandMark(17)}
-            <button type="button" class="crumb-btn" id="wsBtn" title="${esc(s.workspace_root)}">${esc(s.workspace_name)}</button>
+            <button type="button" class="crumb-btn" id="wsBtn" title="Switch workspace (${esc(s.workspace_root)})">${esc(s.workspace_name)} ${ICONS.chevron}</button>
             <span class="branch-chip">${esc(s.current_branch)}</span>
           </div>
           <div class="topbar-right">
@@ -1177,7 +1188,7 @@ function renderApp(): void {
       <header class="ag-topbar">
         <div class="topbar-left">
           ${ICONS.colabBrandMark(18)}
-          <button type="button" class="crumb-btn" id="wsBtn" title="${esc(s.workspace_root)}">${esc(s.workspace_name)}</button>
+          <button type="button" class="crumb-btn" id="wsBtn" title="Switch workspace (${esc(s.workspace_root)})">${esc(s.workspace_name)} ${ICONS.chevron}</button>
           <span class="crumb-sep">/</span>
           <span class="crumb-title">Colab With Gemini</span>
           <span class="branch-chip">${esc(s.current_branch)}</span>
@@ -1357,7 +1368,18 @@ function bindHandlers(): void {
 
   document.getElementById('apToggleBtn')?.addEventListener('click', () => {
     if (!snapshot) return;
-    void invokeServerTool('colab_toggle_autopilot', { enabled: !snapshot.autopilot.enabled });
+    if (window.location.search.includes('demo=1')) {
+      snapshot.autopilot.enabled = !snapshot.autopilot.enabled;
+      snapshot.autopilot.state = snapshot.autopilot.enabled ? 'Autopilot' : 'Stopped';
+      showToast(snapshot.autopilot.enabled ? 'Autopilot Mode enabled.' : 'Autopilot Mode disabled.');
+      renderApp();
+      return;
+    }
+    void invokeServerTool('colab_get_snapshot', {
+      action: 'toggle_autopilot',
+      enabled: !snapshot.autopilot.enabled,
+      tab: rightTab,
+    });
   });
 
   // Popover toggles (stopPropagation prevents document click from closing immediately)

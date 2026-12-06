@@ -388,8 +388,9 @@ def parse_structured_events(
             )
         return parsed
 
-    if text or tools_used:
-        snippet = (text.splitlines()[0] if text else f"Ran tools: {', '.join(tools_used)}")[:240]
+    if tools_used:
+        raw_line = re.sub(r"[`*_#>\[\]]+", "", text.splitlines()[0] if text else "").strip()
+        snippet = (raw_line or f"Ran tools: {', '.join(tools_used[:4])}")[:180]
         parsed.append(
             {
                 "type": "STATUS_UPDATE",
@@ -399,7 +400,7 @@ def parse_structured_events(
                 "branch": branch,
                 "conversation_id": conversation_id,
                 "summary": snippet,
-                "message": text[:1500] if text else snippet,
+                "message": snippet,
                 "tools_used": tools_used,
             }
         )

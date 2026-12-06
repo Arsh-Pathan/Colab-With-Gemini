@@ -961,15 +961,19 @@ const html = `<!DOCTYPE html>
 
   #toastBanner {
     position: fixed;
-    top: 54px;
+    top: 48px;
     left: 50%;
     transform: translateX(-50%) translateY(-6px);
+    max-width: min(360px, calc(100% - 24px));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     background: var(--ag-card);
     color: var(--ag-fg);
     border: 1px solid var(--ag-line-strong);
-    padding: 6px 13px;
+    padding: 5px 12px;
     border-radius: 999px;
-    font-size: 12px;
+    font-size: 11.5px;
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.16s ease, transform 0.16s ease;

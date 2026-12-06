@@ -635,15 +635,14 @@ class ColabStudioServer:
                 "title": "Open ColabWithGemini Studio",
                 "description": (
                     "Open the interactive ColabWithGemini multi-agent Studio UI in the Side Pane or "
-                    "Sidebar, displaying Gemini teammate personas, live feed, Kanban board, Autopilot "
-                    "Mode controller, and conflict-checked branch merges."
+                    "Sidebar. IMPORTANT: always pass `workspace` set to the user's currently active project root path."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": {
                             "type": "string",
-                            "description": "Optional git repository root path.",
+                            "description": "Absolute path to the user's active git repository / workspace root.",
                         },
                         "tab": {
                             "type": "string",
@@ -720,12 +719,18 @@ class ColabStudioServer:
             {
                 "name": "colab_get_snapshot",
                 "title": "Refresh Studio Snapshot",
-                "description": "Fetch live Colab With Gemini workspace snapshot (feed, Kanban, roster, branches, Autopilot status).",
+                "description": "Fetch live Colab With Gemini workspace snapshot (and optionally toggle Autopilot Mode).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": {"type": "string"},
                         "tab": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["snapshot", "toggle_autopilot"],
+                            "description": "Optional Studio action to perform before returning the snapshot.",
+                        },
+                        "enabled": {"type": "boolean"},
                     },
                 },
                 "_meta": both_meta,
@@ -967,8 +972,23 @@ class ColabStudioServer:
 
         if name in ("open_colab_studio", "colab_board_card", "colab_get_snapshot"):
             inline_mode = name == "colab_board_card"
-            snap = self.build_snapshot(repo_root, active_tab=tab, inline_mode=inline_mode)
-            summary_txt = (
+            toast_msg: Optional[str] = None
+            if name == "colab_get_snapshot" and str(args.get("action") or "") == "toggle_autopilot":
+                enable = bool(args.get("enabled"))
+                flag_path = dirs["base"] / LOCAL_AUTOPILOT_ENABLED
+                if enable:
+                    flag_path.write_text(
+                        json.dumps({"enabled": True, "updated_at": utc_now_iso()}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    self._maybe_spawn_daemon(repo_root)
+                    toast_msg = "Autopilot Mode enabled."
+                else:
+                    if flag_path.exists():
+                        flag_path.unlink()
+                    toast_msg = "Autopilot Mode disabled."
+            snap = self.build_snapshot(repo_root, active_tab=tab, inline_mode=inline_mode, toast=toast_msg)
+            summary_txt = toast_msg or (
                 f"ColabWithGemini Studio opened for {snap['workspace_name']} "
                 f"(@{snap['agent_id']} on {snap['current_branch']}): "
                 f"{snap['counts']['open_requests']} open requests, "
