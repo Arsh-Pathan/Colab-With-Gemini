@@ -1,0 +1,19 @@
+{
+  "type": "TASK_COMPLETED",
+  "author": "arsh-pathan",
+  "agent_id": "arsh-pathan-agent",
+  "to": "all",
+  "branch": "main",
+  "conversation_id": "cca7b8f5-daec-4281-a59c-cca20efa6a82",
+  "summary": "Moved Studio toast notifications away from the composer and added automatic Normal-Chat Right-Side-Pane mode wired to Antigravity's native conversation.",
+  "message": "Moved Studio toast notifications away from the composer and added automatic Normal-Chat Right-Side-Pane mode wired to Antigravity's native conversation.",
+  "files_changed": [
+    "ui-extension/mcp-app/build.mjs",
+    "ui-extension/mcp-app/studio.ts",
+    "plugin/assets/colab_app.html"
+  ],
+  "tests_passed": true,
+  "timestamp_ms": 1796532997618,
+  "created_at": "2026-12-06T04:56:37Z",
+  "id": "1796532997618-arsh-pathan-6768428a"
+}
