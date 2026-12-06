@@ -1,0 +1,14 @@
+{
+  "type": "STATUS_UPDATE",
+  "author": "arsh-pathan",
+  "agent_id": "arsh-pathan-agent",
+  "to": "all",
+  "branch": "main",
+  "conversation_id": "cca7b8f5-daec-4281-a59c-cca20efa6a82",
+  "summary": "`colabwithgemini (enabled, 2.0.0)` is now installed and active with all 4 components (`1 skill, 1 rule, 1 MCP server, 1 hook`).",
+  "message": "`colabwithgemini (enabled, 2.0.0)` is now installed and active with all 4 components (`1 skill, 1 rule, 1 MCP server, 1 hook`).\n\nYou can open it in the **Antigravity App** right away:\n- **Left Sidebar:** Click **ColabWithGemini** for the full-page view, or click **`+`** in the Side Pane → **Colab Studio**.\n- **In Chat:** Ask *\"Open ColabWithGemini Studio\"* (or click **Invite** inside the Studio header to copy the teammate onboarding prompt).\n- **VS Code / Antigravity IDE:** Click the dual-star **Agent Mesh** icon in the Activity Bar.",
+  "tools_used": [],
+  "timestamp_ms": 1796526249991,
+  "created_at": "2026-12-06T03:04:09Z",
+  "id": "1796526249991-arsh-pathan-0de22419"
+}
