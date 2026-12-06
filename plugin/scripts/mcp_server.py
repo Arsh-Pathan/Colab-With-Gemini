@@ -69,33 +69,43 @@ class ColabStudioServer:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.last_workspace: Optional[Path] = None
 
-    def _state_file(self) -> Optional[Path]:
-        return (self.data_dir / "studio_prefs.json") if self.data_dir else None
+    def _state_file(self) -> Path:
+        if self.data_dir:
+            return self.data_dir / "studio_prefs.json"
+        return Path.home() / ".antigravity-mesh-studio.json"
+
+    def _global_prefs_file(self) -> Path:
+        return Path.home() / ".antigravity-mesh-studio.json"
+
+    def _read_prefs(self) -> Dict[str, Any]:
+        for path in (self._global_prefs_file(), self._state_file()):
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+                except Exception:
+                    pass
+        return {}
 
     def resolve_workspace(self, requested: Optional[str] = None) -> Path:
         candidates: List[Path] = []
         if requested and requested.strip():
             candidates.append(Path(requested.strip()))
-        env_ws = os.environ.get("COLAB_WORKSPACE", "").strip()
-        if env_ws:
-            candidates.append(Path(env_ws))
+        for env_key in ("COLAB_WORKSPACE", "ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                candidates.append(Path(val))
         if self.last_workspace:
             candidates.append(self.last_workspace)
 
-        sf = self._state_file()
-        if sf and sf.exists():
-            try:
-                saved = json.loads(sf.read_text(encoding="utf-8")).get("last_workspace")
-                if saved:
-                    candidates.append(Path(saved))
-            except Exception:
-                pass
+        prefs = self._read_prefs()
+        if isinstance(prefs.get("last_workspace"), str) and prefs["last_workspace"].strip():
+            candidates.append(Path(prefs["last_workspace"].strip()))
 
         candidates.append(Path.cwd())
-        # Also check parent of plugin if installed inside `.agents/plugins/<name>`
         if PLUGIN_ROOT.parent.name == "plugins" and PLUGIN_ROOT.parent.parent.name in (".agents", ".agent"):
             candidates.append(PLUGIN_ROOT.parent.parent.parent)
-        # Or repo checkout where `plugin/` lives alongside `.antigravity-mesh/`
         if (PLUGIN_ROOT.parent / ".antigravity-mesh").exists():
             candidates.append(PLUGIN_ROOT.parent)
 
@@ -112,10 +122,21 @@ class ColabStudioServer:
 
     def _remember_workspace(self, root: Path) -> None:
         self.last_workspace = root
-        sf = self._state_file()
-        if sf:
+        resolved = str(root.resolve())
+        for path in {self._global_prefs_file(), self._state_file()}:
             try:
-                sf.write_text(json.dumps({"last_workspace": str(root)}, indent=2) + "\n", encoding="utf-8")
+                data: Dict[str, Any] = {}
+                if path.exists():
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                recent = [str(p) for p in data.get("recent_workspaces", []) if isinstance(p, str) and p != resolved]
+                recent.insert(0, resolved)
+                data["last_workspace"] = resolved
+                data["recent_workspaces"] = recent[:8]
+                data["updated_at"] = utc_now_iso()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             except Exception:
                 pass
 
@@ -279,9 +300,17 @@ class ColabStudioServer:
             ],
         }
 
+        prefs = self._read_prefs()
+        recent_ws = [
+            str(p) for p in prefs.get("recent_workspaces", []) if isinstance(p, str) and Path(p).exists()
+        ]
+        if str(state.repo_root) not in recent_ws:
+            recent_ws.insert(0, str(state.repo_root))
+
         return {
             "workspace_root": str(state.repo_root),
             "workspace_name": state.repo_root.name,
+            "recent_workspaces": recent_ws[:8],
             "origin_url": get_origin_url(repo_root),
             "invite_prompt": build_invite_prompt(state),
             "git_user": state.git_user,
@@ -318,7 +347,7 @@ class ColabStudioServer:
             "com.google.antigravity/ui": {
                 "entrypoints": [
                     {"type": "aux_pane", "title": "Colab Studio"},
-                    {"type": "global", "title": "ColabWithGemini"},
+                    {"type": "global", "title": "Colab With Gemini"},
                 ]
             },
         }
@@ -326,11 +355,6 @@ class ColabStudioServer:
             "ui": {
                 "resourceUri": APP_URI,
                 "visibility": ["model", "app"],
-            }
-        }
-        app_only_meta = {
-            "ui": {
-                "visibility": ["app"],
             }
         }
         both_meta = {
@@ -386,7 +410,7 @@ class ColabStudioServer:
             {
                 "name": "colab_get_snapshot",
                 "title": "Refresh Studio Snapshot",
-                "description": "App-only live state refresh for ColabWithGemini Studio.",
+                "description": "Fetch live Colab With Gemini workspace snapshot (feed, Kanban, roster, branches, Autopilot status).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -394,7 +418,7 @@ class ColabStudioServer:
                         "tab": {"type": "string"},
                     },
                 },
-                "_meta": app_only_meta,
+                "_meta": both_meta,
             },
             {
                 "name": "colab_sync_remote",
@@ -459,7 +483,7 @@ class ColabStudioServer:
             {
                 "name": "colab_toggle_autopilot",
                 "title": "Toggle Autonomous Autopilot Mode",
-                "description": "Enable or disable local `.antigravity-mesh/.autopilot_enabled` and spawn/stop daemon.",
+                "description": "Enable or disable local `.antigravity-mesh/.autopilot_enabled` and spawn/stop the Autopilot daemon.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -468,7 +492,7 @@ class ColabStudioServer:
                     },
                     "required": ["enabled"],
                 },
-                "_meta": app_only_meta,
+                "_meta": both_meta,
             },
             {
                 "name": "colab_merge_branch",
@@ -665,6 +689,7 @@ class ColabStudioServer:
         candidates = [
             repo_root / "autopilot" / "autopilot_daemon.py",
             PLUGIN_ROOT.parent / "autopilot" / "autopilot_daemon.py",
+            SCRIPT_DIR / "autopilot_daemon.py",
         ]
         daemon_script = next((p for p in candidates if p.exists()), None)
         if not daemon_script:

@@ -1,27 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <linearGradient id="agSurface" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A1B1E"/>
-      <stop offset="100%" stop-color="#131314"/>
-    </linearGradient>
-    <linearGradient id="geminiMark" x1="56" y1="56" x2="184" y2="184" gradientUnits="userSpaceOnUse">
+    <linearGradient id="geminiPrimary" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#4285F4"/>
-      <stop offset="52%" stop-color="#9B72CB"/>
-      <stop offset="100%" stop-color="#D96570"/>
+      <stop offset="48%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#EC4899"/>
     </linearGradient>
-    <linearGradient id="geminiPeer" x1="144" y1="132" x2="204" y2="196" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A8C7FA"/>
-      <stop offset="100%" stop-color="#4285F4"/>
+    <linearGradient id="geminiPartner" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="orbitArc" x1="48" y1="196" x2="208" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#34D399"/>
     </linearGradient>
   </defs>
 
-  <!-- Antigravity dark matte squircle (10% safe margin) -->
-  <rect x="24" y="24" width="208" height="208" rx="44" fill="url(#agSurface)"/>
-  <rect x="24.75" y="24.75" width="206.5" height="206.5" rx="43.25" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5"/>
+  <!-- Subtle collaboration orbital arcs (transparent background, 10% safe margin) -->
+  <path d="M56 176 A86 86 0 0 1 174 52" stroke="url(#orbitArc)" stroke-width="10" stroke-linecap="round" opacity="0.55"/>
+  <path d="M202 88 A86 86 0 0 1 92 204" stroke="url(#geminiPrimary)" stroke-width="10" stroke-linecap="round" opacity="0.45"/>
 
   <!-- Primary Google Gemini 4-point star -->
-  <path d="M114 54 C114 91.6 91.6 114 54 114 C91.6 114 114 136.4 114 174 C114 136.4 136.4 114 174 114 C136.4 114 114 91.6 114 54 Z" fill="url(#geminiMark)"/>
+  <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#geminiPrimary)"/>
 
-  <!-- Collaborative secondary Gemini star -->
-  <path d="M174 132 C174 153.5 160.5 167 139 167 C160.5 167 174 180.5 174 202 C174 180.5 187.5 167 209 167 C187.5 167 174 153.5 174 132 Z" fill="url(#geminiPeer)"/>
+  <!-- Collaborative partner Gemini 4-point star -->
+  <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#geminiPartner)"/>
+
+  <!-- Crisp accent spark -->
+  <path d="M188 38 C188 50.5 180.5 58 168 58 C180.5 58 188 65.5 188 78 C188 65.5 195.5 58 208 58 C195.5 58 188 50.5 188 38 Z" fill="#FBBF24"/>
 </svg>

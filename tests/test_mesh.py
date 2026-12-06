@@ -327,6 +327,12 @@ class MeshSystemTests(unittest.TestCase):
             tool_names = {t["name"] for t in responses[2]["result"]["tools"]}
             self.assertIn("open_colab_studio", tool_names)
             self.assertIn("colab_copy_invite", tool_names)
+            self.assertIn("colab_toggle_autopilot", tool_names)
+            self.assertIn("colab_get_snapshot", tool_names)
+            for tool in responses[2]["result"]["tools"]:
+                vis = tool.get("_meta", {}).get("ui", {}).get("visibility", [])
+                self.assertIn("model", vis, f"Tool {tool['name']} must include 'model' visibility")
+                self.assertIn("app", vis, f"Tool {tool['name']} must include 'app' visibility")
 
             studio_snap = responses[3]["result"]["structuredContent"]
             self.assertEqual(studio_snap["agent_id"], "arsh-pathan-agent")

@@ -86,6 +86,7 @@ interface KanbanCard {
 interface StudioSnapshot {
   workspace_root: string;
   workspace_name: string;
+  recent_workspaces?: string[];
   origin_url?: string;
   invite_prompt?: string;
   git_user: string;
@@ -125,25 +126,32 @@ let feedFilter: 'all' | 'requests' | 'qa' | 'handoffs' = 'all';
 let composerMode: 'request' | 'question' = 'request';
 let composerOpen = false;
 let inviteModalOpen = false;
+let workspaceModalOpen = false;
 let inviteNoteDraft = '';
 let busyLabel: string | null = null;
 let canSendMessage = false;
 let canUpdateContext = false;
 let toastTimer: number | undefined;
 
-/* Crisp 14-16px monochrome Antigravity-style stroke SVG icons */
+  /* Crisp 14-16px monochrome Antigravity-style stroke SVG icons */
 const ICONS = {
-  geminiBrand: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  geminiBrand: `<svg width="18" height="18" viewBox="0 0 256 256" fill="none" aria-hidden="true">
     <defs>
-      <linearGradient id="gMark" x1="2" y1="2" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+      <linearGradient id="gP" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#4285F4"/>
-        <stop offset="55%" stop-color="#9B72CB"/>
-        <stop offset="100%" stop-color="#D96570"/>
+        <stop offset="48%" stop-color="#8B5CF6"/>
+        <stop offset="100%" stop-color="#EC4899"/>
+      </linearGradient>
+      <linearGradient id="gS" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#38BDF8"/>
+        <stop offset="100%" stop-color="#34D399"/>
       </linearGradient>
     </defs>
-    <path d="M10 2.5C10 7.2 7.2 10 2.5 10C7.2 10 10 12.8 10 17.5C10 12.8 12.8 10 17.5 10C12.8 10 10 7.2 10 2.5Z" fill="url(#gMark)"/>
-    <path d="M17.5 12.5C17.5 15 16 16.5 13.5 16.5C16 16.5 17.5 18 17.5 20.5C17.5 18 19 16.5 21.5 16.5C19 16.5 17.5 15 17.5 12.5Z" fill="#A8C7FA"/>
+    <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#gP)"/>
+    <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#gS)"/>
   </svg>`,
+  folder: `<svg class="icon" viewBox="0 0 16 16"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z"/></svg>`,
+  send: `<svg class="icon" viewBox="0 0 16 16"><path d="M8 12.5V3.5M4.2 7.2 8 3.5l3.8 3.7"/></svg>`,
   invite: `<svg class="icon" viewBox="0 0 16 16"><path d="M6.5 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM2 13.5c0-2.2 2-3.8 4.5-3.8s4.5 1.6 4.5 3.8M12.5 5.5v4M10.5 7.5h4"/></svg>`,
   sync: `<svg class="icon" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 0 1-9.4 3.9M2.5 8a5.5 5.5 0 0 1 9.4-3.9M12.2 2.2v2.4h-2.4M3.8 13.8v-2.4h2.4"/></svg>`,
   copy: `<svg class="icon" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.8c0-.7-.6-1.3-1.3-1.3H3.8c-.7 0-1.3.6-1.3 1.3v5.4c0 .7.6 1.3 1.3 1.3h1.7"/></svg>`,
@@ -583,7 +591,10 @@ function renderApp(): void {
         <div class="ag-header-top">
           <div class="ag-brand">
             ${ICONS.geminiBrand}
-            <h1 class="ag-title">ColabWithGemini</h1>
+            <h1 class="ag-title">Colab With Gemini</h1>
+            <button class="ws-chip" id="wsBtn" title="${esc(s.workspace_root)}">
+              ${ICONS.folder}<span>${esc(s.workspace_name)}</span>
+            </button>
             <span class="ag-subtitle"><code>@${esc(s.agent_id)}</code> · <code>${esc(s.current_branch)}</code></span>
           </div>
 
@@ -624,6 +635,34 @@ function renderApp(): void {
       </header>
 
       ${ap.last_error ? `<div class="error-bar">${esc(ap.last_error)}</div>` : ''}
+
+      ${
+        workspaceModalOpen
+          ? `<section class="invite-panel">
+              <div class="invite-head">
+                <div>
+                  <div class="invite-title">Switch Workspace</div>
+                  <div class="muted-xs">Current: <code>${esc(s.workspace_root)}</code></div>
+                </div>
+                <button class="icon-only-btn" id="closeWsBtn" title="Close">${ICONS.close}</button>
+              </div>
+              ${
+                s.recent_workspaces && s.recent_workspaces.length > 0
+                  ? `<div class="chip-row">${s.recent_workspaces
+                      .map(
+                        (w) =>
+                          `<button class="btn-subtle ${w === s.workspace_root ? 'active' : ''}" data-switch-ws="${esc(w)}">${ICONS.folder}<span>${esc(w.split(/[\\/]/).filter(Boolean).pop() || w)}</span></button>`,
+                      )
+                      .join('')}</div>`
+                  : ''
+              }
+              <form id="wsForm" style="display:flex;gap:6px">
+                <input type="text" class="ag-input" id="wsPathInput" value="${esc(s.workspace_root)}" placeholder="Paste absolute path to git repository..." />
+                <button type="submit" class="btn-primary-sm">Open</button>
+              </form>
+            </section>`
+          : ''
+      }
 
       ${
         inviteModalOpen
@@ -707,8 +746,8 @@ function renderApp(): void {
                         : ''
                     }
                     <span class="spacer"></span>
-                    <button type="submit" class="btn-primary-sm" ${busyLabel ? 'disabled' : ''}>
-                      ${composerMode === 'request' ? 'Submit Request' : 'Send Question'}
+                    <button type="submit" class="send-pill-btn" ${busyLabel ? 'disabled' : ''} title="Submit">
+                      ${ICONS.send}<span>${composerMode === 'request' ? 'Submit' : 'Send'}</span>
                     </button>
                   </div>
                 </form>`
@@ -721,6 +760,36 @@ function renderApp(): void {
 }
 
 function bindHandlers(): void {
+  document.getElementById('wsBtn')?.addEventListener('click', () => {
+    workspaceModalOpen = !workspaceModalOpen;
+    if (workspaceModalOpen) inviteModalOpen = false;
+    renderApp();
+  });
+
+  document.getElementById('closeWsBtn')?.addEventListener('click', () => {
+    workspaceModalOpen = false;
+    renderApp();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-switch-ws]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ws = btn.dataset.switchWs;
+      if (!ws || !snapshot) return;
+      workspaceModalOpen = false;
+      snapshot.workspace_root = ws;
+      void invokeServerTool('colab_get_snapshot', { workspace: ws, tab: currentTab });
+    });
+  });
+
+  document.getElementById('wsForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = (document.getElementById('wsPathInput') as HTMLInputElement | null)?.value.trim();
+    if (!val || !snapshot) return;
+    workspaceModalOpen = false;
+    snapshot.workspace_root = val;
+    void invokeServerTool('colab_get_snapshot', { workspace: val, tab: currentTab });
+  });
+
   document.getElementById('syncBtn')?.addEventListener('click', () => {
     void invokeServerTool('colab_sync_remote');
   });
@@ -1080,7 +1149,7 @@ async function boot(): Promise<void> {
   // Default to Antigravity dark mode when opened standalone or before host theme arrives
   applyDocumentTheme('dark');
 
-  if (window.location.search.includes('demo=1') || window.location.protocol.startsWith('http')) {
+  if (window.location.search.includes('demo=1')) {
     snapshot = DEMO_SNAPSHOT;
     canSendMessage = true;
     canUpdateContext = true;
@@ -1088,9 +1157,7 @@ async function boot(): Promise<void> {
       inviteModalOpen = true;
     }
     renderApp();
-    if (window.location.search.includes('demo=1')) {
-      return;
-    }
+    return;
   }
 
   renderApp();

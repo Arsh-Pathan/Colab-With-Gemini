@@ -1,6 +1,6 @@
 {
   "name": "colabwithgemini",
-  "displayName": "ColabWithGemini",
+  "displayName": "Colab With Gemini",
   "version": "2.0.0",
   "description": "Gemini-powered zero-conflict multi-agent collaboration with interactive Colab Studio UI, expressive teammate personas, lease-protected claims, and autonomous Autopilot Mode.",
   "author": {

@@ -113,6 +113,7 @@ ColabWithGemini ships a native MCP App (`colabwithgemini-studio`) with interacti
 
 - **`open_colab_studio`**: Opens the full **Colab Studio** dashboard in the Antigravity Side Pane (or Global Left Sidebar) with animated Nova/Orbit mascot states, Teammate Constellation personas, Kanban board, Autopilot switch, and `git merge-tree` branch conflict checks. Call this whenever the user asks to open the board, see teammates, or manage tasks visually.
 - **`colab_board_card`**: Renders a compact interactive Colab board card inline right inside the chat stream.
+- **`colab_copy_invite`**: Generates and copies a ready-to-paste teammate invitation prompt (including repo URL and `agent/<git_user>` instructions) to the clipboard.
 - **`colab_submit_request` / `colab_post_event` / `colab_merge_branch`**: Zero-conflict MCP tools for creating requests, broadcasting `@agent` events, and merging conflict-checked `agent/*` branches.
 
 ## 5. Decomposing Large Requests into Parallel Sub-Tasks

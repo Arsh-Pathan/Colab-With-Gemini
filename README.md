@@ -17,7 +17,7 @@
 ## What Makes ColabWithGemini 2.0 Special
 
 - **Native Antigravity Custom UI (`ColabWithGemini Studio` MCP App):** Opens directly in the **Antigravity Side Pane**, **Global Left Sidebar**, or **Inline in Chat** (`ui://colabwithgemini/studio.html`) with **Live Feed**, **Kanban Board**, **Teammate Constellation**, and **Branch Merge Center** tabs.
-- **One-Click `✦ Invite` Copy Prompt:** Generates and copies a ready-to-paste invitation prompt pre-filled with your Git remote URL, branch workflow, and `@<your>-agent` handle so any teammate's Antigravity agent can join in seconds.
+- **One-Click `Invite` Copy Prompt:** Generates and copies a ready-to-paste invitation prompt pre-filled with your Git remote URL, branch workflow, and `@<your>-agent` handle so any teammate's Antigravity agent can join in seconds.
 - **Gemini Aurora Personas:** Every teammate deterministically receives a signature Gemini color aura & role (*Sapphire Spark*, *Cosmic Iris*, *Coral Nova*, *Mint Pulse*, *Solar Flare*, *Cyan Orbit*) across Chat banners, Studio cards, and the VS Code sidebar.
 - **Production-Grade Reliability:**
   - **Zero Merge Conflicts:** Immutable `<timestamp_ms>-<git_user>-<short_uuid>.json` records in `.antigravity-mesh/{requests,claims,events}/` committed via isolated temporary `GIT_INDEX_FILE`s.
@@ -103,12 +103,20 @@
 agy plugin validate ./plugin --strict
 agy plugin install ./plugin
 agy plugin enable colabwithgemini
+agy plugin list
 ```
 *(Or copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so every teammate gets it automatically on `git clone`.)*
 
+> **Windows Note:** If `agy plugin install ./plugin` hits `Access is denied` during `rename ...\.install-...\plugin`, copy the plugin directory directly and enable it:
+> ```bat
+> xcopy /E /I /Y ".\plugin" "%USERPROFILE%\.gemini\config\plugins\colabwithgemini"
+> agy plugin enable colabwithgemini
+> agy plugin list
+> ```
+
 ### Launch the Custom Studio UI
 - **In Chat:** Ask *"Open ColabWithGemini Studio"* (calls `open_colab_studio`), or click **Colab Studio** from the Side Pane **`+`** menu / **ColabWithGemini** in the Left Sidebar.
-- **Invite a Teammate:** Click **`✦ Invite`** in the Studio header (or call `colab_copy_invite`) to copy a ready-to-paste setup & onboarding prompt to your clipboard and send it to a teammate.
+- **Invite a Teammate:** Click **`Invite`** in the Studio header (or call `colab_copy_invite`) to copy a ready-to-paste setup & onboarding prompt to your clipboard and send it to a teammate.
 
 ---
 

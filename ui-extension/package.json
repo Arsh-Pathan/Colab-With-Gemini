@@ -1,6 +1,6 @@
 {
   "name": "colabwithgemini-ui",
-  "displayName": "ColabWithGemini",
+  "displayName": "Colab With Gemini",
   "description": "Gemini-inspired live multi-agent collaboration sidebar, expressive teammate personas, Kanban board, Autopilot controller, and conflict-checked branch merges.",
   "version": "2.0.0",
   "publisher": "antigravity-mesh",

@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "plugin" / "scripts"
+_HERE = Path(__file__).resolve().parent
+REPO_SCRIPTS_DIR = _HERE if (_HERE / "mesh_core.py").exists() else _HERE.parent / "plugin" / "scripts"
 if str(REPO_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_SCRIPTS_DIR))
 

@@ -328,7 +328,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
           <path d="M10 2.5C10 7.2 7.2 10 2.5 10C7.2 10 10 12.8 10 17.5C10 12.8 12.8 10 17.5 10C12.8 10 10 7.2 10 2.5Z" fill="#4285F4"/>
           <path d="M17.5 12.5C17.5 15 16 16.5 13.5 16.5C16 16.5 17.5 18 17.5 20.5C17.5 18 19 16.5 21.5 16.5C19 16.5 17.5 15 17.5 12.5Z" fill="#A8C7FA"/>
         </svg>
-        <span class="brand-title">ColabWithGemini</span>
+        <span class="brand-title">Colab With Gemini</span>
       </div>
       <div style="display:flex;gap:5px">
         <button class="btn" id="inviteBtn" title="Copy prompt to invite a teammate">Invite</button>

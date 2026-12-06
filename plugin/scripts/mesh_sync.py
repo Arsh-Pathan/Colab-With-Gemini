@@ -407,9 +407,31 @@ def parse_structured_events(
     return parsed
 
 
+def _record_active_workspace(repo_root: Path) -> None:
+    """Persist the most recently active Antigravity workspace for the Global MCP Studio."""
+    prefs_path = Path.home() / ".antigravity-mesh-studio.json"
+    try:
+        data: Dict[str, Any] = {}
+        if prefs_path.exists():
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        resolved = str(repo_root.resolve())
+        recent = [str(p) for p in data.get("recent_workspaces", []) if isinstance(p, str) and p != resolved]
+        recent.insert(0, resolved)
+        data["last_workspace"] = resolved
+        data["recent_workspaces"] = recent[:8]
+        data["updated_at"] = utc_now_iso()
+        prefs_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: bool) -> int:
     repo_root = resolve_repo_root(stdin_payload, workspace)
     ensure_mesh_dirs(repo_root)
+    if not dry_run:
+        _record_active_workspace(repo_root)
 
     if dry_run:
         sync_note = "Dry-run mode (skipped git pull --rebase)."
@@ -442,6 +464,8 @@ def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run
 def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: bool) -> int:
     repo_root = resolve_repo_root(stdin_payload, workspace)
     dirs = ensure_mesh_dirs(repo_root)
+    if not dry_run:
+        _record_active_workspace(repo_root)
 
     conversation_id = str(stdin_payload.get("conversationId") or "cli-session")
     transcript_raw = stdin_payload.get("transcriptPath")
