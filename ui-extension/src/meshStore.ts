@@ -181,6 +181,18 @@ export class MeshStore {
     await fs.promises.mkdir(this.eventsDir, { recursive: true });
     await fs.promises.mkdir(this.requestsDir, { recursive: true });
     await fs.promises.mkdir(this.claimsDir, { recursive: true });
+    const gitignorePath = path.join(this.meshDir, '.gitignore');
+    if (!fs.existsSync(gitignorePath)) {
+      await fs.promises.writeFile(
+        gitignorePath,
+        '# Local machine-only Colab With Gemini state (never committed)\n' +
+          '.autopilot_enabled\n' +
+          '.autopilot_status.json\n' +
+          '.emit_state.json\n' +
+          '.tmp-*.json\n',
+        'utf8',
+      );
+    }
   }
 
   public async getGitUser(): Promise<string> {
@@ -398,8 +410,134 @@ export class MeshStore {
     return branches.sort((a, b) => a.branch.localeCompare(b.branch));
   }
 
+  private async readCrossBranchRecords(
+    seen: { requests: Set<string>; claims: Set<string>; events: Set<string> },
+  ): Promise<{
+    requests: Array<Record<string, unknown>>;
+    claims: Array<Record<string, unknown>>;
+    events: Array<Record<string, unknown>>;
+  }> {
+    const out = {
+      requests: [] as Array<Record<string, unknown>>,
+      claims: [] as Array<Record<string, unknown>>,
+      events: [] as Array<Record<string, unknown>>,
+    };
+    const refsRes = await this.runGit([
+      'for-each-ref',
+      '--format=%(refname)',
+      'refs/heads/main',
+      'refs/heads/master',
+      'refs/heads/agent/',
+      'refs/remotes/origin/main',
+      'refs/remotes/origin/master',
+      'refs/remotes/origin/agent/',
+    ]);
+    if (refsRes.code !== 0 || !refsRes.stdout) {
+      return out;
+    }
+
+    const items: Array<{ oid: string; subdir: 'requests' | 'claims' | 'events'; fname: string }> = [];
+    for (const ref of refsRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      const lsRes = await this.runGit(['ls-tree', '-r', '--format=%(objectname)\t%(path)', ref, '--', '.antigravity-mesh']);
+      if (lsRes.code !== 0 || !lsRes.stdout) {
+        continue;
+      }
+      for (const line of lsRes.stdout.split(/\r?\n/)) {
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx === -1) {
+          continue;
+        }
+        const oid = line.slice(0, tabIdx).trim();
+        const relPath = line.slice(tabIdx + 1).trim();
+        const parts = relPath.split('/');
+        if (parts.length !== 3 || parts[0] !== '.antigravity-mesh' || !parts[2].toLowerCase().endsWith('.json')) {
+          continue;
+        }
+        const subdir = parts[1];
+        const fname = parts[2];
+        if ((subdir !== 'requests' && subdir !== 'claims' && subdir !== 'events') || fname.startsWith('.')) {
+          continue;
+        }
+        if (seen[subdir].has(fname)) {
+          continue;
+        }
+        seen[subdir].add(fname);
+        items.push({ oid, subdir, fname });
+      }
+    }
+
+    if (items.length === 0) {
+      return out;
+    }
+
+    const batchOut = await new Promise<Buffer | null>((resolve) => {
+      const child = cp.execFile(
+        'git',
+        ['-C', this.workspaceRoot, 'cat-file', '--batch'],
+        { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024, timeout: 25000 },
+        (err, stdout) => {
+          if (err || !Buffer.isBuffer(stdout)) {
+            resolve(null);
+            return;
+          }
+          resolve(stdout);
+        },
+      );
+      child.stdin?.end(items.map((i) => i.oid).join('\n') + '\n');
+    });
+
+    if (!batchOut) {
+      return out;
+    }
+
+    let pos = 0;
+    const total = batchOut.length;
+    for (const entry of items) {
+      if (pos >= total) {
+        break;
+      }
+      const nl = batchOut.indexOf(10, pos);
+      if (nl === -1) {
+        break;
+      }
+      const header = batchOut.subarray(pos, nl).toString('utf8').trim();
+      pos = nl + 1;
+      const hparts = header.split(/\s+/);
+      if (hparts.length < 3 || hparts[1] !== 'blob' || !/^\d+$/.test(hparts[2])) {
+        continue;
+      }
+      const size = Number(hparts[2]);
+      const raw = batchOut.subarray(pos, pos + size).toString('utf8');
+      pos += size;
+      if (pos < total && batchOut[pos] === 13) {
+        pos += 1;
+      }
+      if (pos < total && batchOut[pos] === 10) {
+        pos += 1;
+      }
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          const stem = entry.fname.replace(/\.json$/i, '');
+          if (!rec.id) {
+            rec.id = stem;
+          }
+          if (!rec.timestamp_ms) {
+            const prefix = stem.split('-', 1)[0];
+            rec.timestamp_ms = /^\d+$/.test(prefix) ? Number(prefix) : 0;
+          }
+          rec._filename = entry.fname;
+          out[entry.subdir].push(rec);
+        }
+      } catch {
+        // Skip malformed blobs
+      }
+    }
+    return out;
+  }
+
   public async getSnapshot(): Promise<MeshSnapshot> {
-    await this.ensureDirs();
     const nowMs = Date.now();
     const [gitUser, currentBranch, mainBranch, requests, claims, events] = await Promise.all([
       this.getGitUser(),
@@ -410,10 +548,32 @@ export class MeshStore {
       this.readJsonDir(this.eventsDir),
     ]);
 
+    const seen = {
+      requests: new Set(requests.map((r) => String(r._filename ?? ''))),
+      claims: new Set(claims.map((c) => String(c._filename ?? ''))),
+      events: new Set(events.map((e) => String(e._filename ?? ''))),
+    };
+    const cross = await this.readCrossBranchRecords(seen);
+    const sortByTs = (arr: Array<Record<string, unknown>>) =>
+      arr.sort((a, b) => Number(a.timestamp_ms ?? 0) - Number(b.timestamp_ms ?? 0) || String(a._filename ?? '').localeCompare(String(b._filename ?? '')));
+    if (cross.requests.length > 0) {
+      requests.push(...cross.requests);
+      sortByTs(requests);
+    }
+    if (cross.claims.length > 0) {
+      claims.push(...cross.claims);
+      sortByTs(claims);
+    }
+    if (cross.events.length > 0) {
+      events.push(...cross.events);
+      sortByTs(events);
+    }
+
     const agentId = `${gitUser}-agent`;
     const autopilot = await this.readAutopilotStatus(agentId, currentBranch);
 
     const lastActivityByAgent = new Map<string, number>();
+    const releasedTargetsByAgent = new Set<string>();
     const completedIds = new Set<string>();
     const answeredQuestions = new Set<string>();
     const completedBranches = new Set<string>();
@@ -466,6 +626,8 @@ export class MeshStore {
         if (typeof ev.branch === 'string' && ev.branch.startsWith('agent/') && ev.tests_passed === true) {
           completedBranches.add(ev.branch);
         }
+      } else if (evType === 'CLAIM_RELEASED' && taskId && sender) {
+        releasedTargetsByAgent.add(`${taskId}::${sender}`);
       } else if (evType === 'AGENT_ANSWER') {
         const qid = String(ev.question_id ?? ev.in_reply_to ?? '').trim();
         if (qid) {
@@ -480,7 +642,7 @@ export class MeshStore {
       const holder = String(c.agent_id ?? `${c.author ?? 'agent'}-agent`);
       const ts = Number(c.timestamp_ms ?? 0);
       touchRoster(String(c.author ?? ''), holder, ts, String(c.branch ?? ''));
-      if (!targetId || claimsByTarget.has(targetId)) {
+      if (!targetId || releasedTargetsByAgent.has(`${targetId}::${holder}`) || claimsByTarget.has(targetId)) {
         continue;
       }
       const ttlSec = typeof c.lease_ttl_sec === 'number' ? c.lease_ttl_sec : DEFAULT_CLAIM_TTL_SEC;
@@ -774,7 +936,15 @@ export class MeshStore {
     if (fs.existsSync(this.enabledFlagPath)) {
       await fs.promises.unlink(this.enabledFlagPath);
     }
-    return { ok: true, message: 'Autopilot Mode disabled (daemon will stop cleanly).' };
+    if (this.daemonProcess && !this.daemonProcess.killed && this.daemonProcess.exitCode === null) {
+      try {
+        this.daemonProcess.kill();
+      } catch {
+        // Ignore shutdown error
+      }
+      this.daemonProcess = null;
+    }
+    return { ok: true, message: 'Autopilot Mode disabled.' };
   }
 
   private ensureDaemonRunning(): void {

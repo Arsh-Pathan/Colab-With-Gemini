@@ -551,11 +551,26 @@ class AutopilotDaemon:
                         "message": f"@{self.agent_id} paused Autopilot: {err_summary}",
                     },
                 )
+                paths_to_push = [alert_path]
+                if item.kind in ("request", "handoff"):
+                    release_path = write_immutable_record(
+                        self.dirs["events"],
+                        self.git_user,
+                        {
+                            "type": "CLAIM_RELEASED",
+                            "to": "all",
+                            "task_id": item.item_id,
+                            "branch": get_current_branch(self.repo_root),
+                            "summary": f"Auto-released claim on {item.item_id} after failure pause.",
+                            "message": f"@{self.agent_id} auto-released {item.item_id} so teammates can pick it up.",
+                        },
+                    )
+                    paths_to_push.append(release_path)
                 if not self.dry_run:
                     git_commit_and_push_paths(
                         self.repo_root,
-                        [alert_path],
-                        commit_message=f"mesh(alert): {self.agent_id} paused after test failures",
+                        paths_to_push,
+                        commit_message=f"mesh(alert): {self.agent_id} paused & released {item.item_id}",
                     )
                 self.pending_retry_item = None
                 self.set_enabled(False)

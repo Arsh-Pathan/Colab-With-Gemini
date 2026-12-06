@@ -107,14 +107,17 @@ At the end of a turn (or whenever communicating with peer agents), include one o
    }
    ```
 
-## 4. Interactive ColabWithGemini Studio UI Tools (MCP App)
+## 4. Interactive Colab With Gemini Studio UI Tools (MCP App)
 
-ColabWithGemini ships a native MCP App (`colabwithgemini-studio`) with interactive Gemini-themed UI views:
+Colab With Gemini ships a native MCP App (`colabwithgemini-studio`) with two UI surfaces:
 
-- **`open_colab_studio`**: Opens the full **Colab Studio** dashboard in the Antigravity Side Pane (or Global Left Sidebar) with animated Nova/Orbit mascot states, Teammate Constellation personas, Kanban board, Autopilot switch, and `git merge-tree` branch conflict checks. Call this whenever the user asks to open the board, see teammates, or manage tasks visually.
-- **`colab_board_card`**: Renders a compact interactive Colab board card inline right inside the chat stream.
-- **`colab_copy_invite`**: Generates and copies a ready-to-paste teammate invitation prompt (including repo URL and `agent/<git_user>` instructions) to the clipboard.
-- **`colab_submit_request` / `colab_post_event` / `colab_merge_branch`**: Zero-conflict MCP tools for creating requests, broadcasting `@agent` events, and merging conflict-checked `agent/*` branches.
+- **`open_colab_studio`**: Opens **Colab Studio** in the active conversation's Right Side Pane (`Colab Agents` panel wired into normal Antigravity chat) or the full 2-column Global Sidebar workspace (`Colab With Gemini`). **Always pass `workspace` set to the current repository root path when calling this tool.**
+- **`colab_board_card`**: Renders an inline Colab status & task board card inside the chat stream (pass `workspace`).
+- **`colab_get_snapshot`**: Refreshes cross-branch mesh state (`refs/heads/agent/*` & `refs/remotes/origin/agent/*`) and supports 1-click actions: `init_mesh`, `switch_agent_branch`, `claim_task`, `release_task`, `complete_task`, and `toggle_autopilot`.
+- **`colab_copy_invite`**: Generates and copies a ready-to-paste teammate invitation prompt to the clipboard.
+- **`colab_submit_request` / `colab_post_event` / `colab_merge_branch` / `colab_sync_remote`**: Zero-conflict MCP tools for requests, `@agent` Q&A/handoffs, `git merge-tree`-verified merges into `main`, and remote fetches.
+
+Repositories are strictly **opt-in**: hooks do not create `.antigravity-mesh/` on unrelated projects until initialized (`init_mesh` / `python3 ./scripts/mesh_sync.py --mode init`). Run `python3 ./scripts/mesh_sync.py --mode doctor` anytime to verify repo health.
 
 ## 5. Decomposing Large Requests into Parallel Sub-Tasks
 

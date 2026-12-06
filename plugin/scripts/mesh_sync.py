@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,18 +38,25 @@ from mesh_core import (  # noqa: E402
     DEFAULT_CLAIM_TTL_SEC,
     EVENT_TYPES,
     LOCAL_EMIT_STATE,
+    MESH_DIR_NAME,
     MeshState,
     ensure_mesh_dirs,
     find_repo_root,
     get_agent_branch,
     get_agent_id,
     get_agent_persona,
+    get_current_branch,
     get_git_user,
+    get_main_branch,
     git_commit_and_push_paths,
     git_pull_rebase,
+    has_origin_remote,
     init_colab_mesh,
+    is_git_repo,
     is_mesh_initialized,
+    list_agent_branches,
     load_mesh_state,
+    run_git,
     sort_requests_for_agent,
     utc_now_iso,
     write_immutable_record,
@@ -604,13 +612,65 @@ def mode_status(workspace: Optional[str]) -> int:
     return 0
 
 
+def mode_doctor(workspace: Optional[str]) -> int:
+    """Run non-destructive health diagnostics on the workspace for daily team readiness."""
+    repo_root = find_repo_root(Path(workspace) if workspace else Path.cwd())
+    git_ok = is_git_repo(repo_root)
+    git_user_proc = run_git(repo_root, ["config", "user.name"]) if git_ok else None
+    git_user_set = bool(git_user_proc and git_user_proc.returncode == 0 and git_user_proc.stdout.strip())
+    git_user = get_git_user(repo_root)
+    origin_ok = git_ok and has_origin_remote(repo_root)
+    mesh_ok = is_mesh_initialized(repo_root)
+    gitignore_ok = (repo_root / MESH_DIR_NAME / ".gitignore").is_file()
+    current_branch = get_current_branch(repo_root) if git_ok else ""
+    main_branch = get_main_branch(repo_root) if git_ok else "main"
+    on_agent_branch = bool(current_branch and current_branch != main_branch and current_branch.startswith("agent/"))
+    agy_ok = bool(shutil.which("agy"))
+    branches = list_agent_branches(repo_root) if git_ok else []
+    conflicted = [b["branch"] for b in branches if not b.get("clean_merge", True)]
+
+    checks = [
+        {"name": "is_git_repo", "ok": git_ok, "detail": str(repo_root)},
+        {"name": "git_user_configured", "ok": git_user_set, "detail": git_user},
+        {"name": "has_origin", "ok": origin_ok, "detail": "origin remote configured" if origin_ok else "no origin remote"},
+        {"name": "mesh_initialized", "ok": mesh_ok, "detail": ".antigravity-mesh/ present" if mesh_ok else "not initialized"},
+        {"name": "mesh_gitignore", "ok": gitignore_ok, "detail": ".antigravity-mesh/.gitignore present" if gitignore_ok else "missing"},
+        {"name": "on_agent_branch", "ok": on_agent_branch, "detail": current_branch or "n/a"},
+        {"name": "agy_cli_available", "ok": agy_ok, "detail": shutil.which("agy") or "agy not on PATH"},
+        {"name": "clean_branches", "ok": len(conflicted) == 0, "detail": "all clean" if not conflicted else f"conflicts: {', '.join(conflicted)}"},
+    ]
+    recommendations: List[str] = []
+    if not git_ok:
+        recommendations.append("Run `git init -b main` to initialize a Git repository.")
+    if git_ok and not git_user_set:
+        recommendations.append("Set `git config user.name \"<your-handle>\"` so your `@<user>-agent` identity is unique.")
+    if git_ok and not mesh_ok:
+        recommendations.append("Click `Enable Colab` in Colab Studio or run `python3 mesh_sync.py --mode init`.")
+    if git_ok and mesh_ok and not gitignore_ok:
+        recommendations.append("Run `python3 mesh_sync.py --mode init` to create `.antigravity-mesh/.gitignore`.")
+    if git_ok and not on_agent_branch:
+        recommendations.append(f"Switch to isolated branch `agent/{git_user}` (`git checkout -B agent/{git_user}`).")
+    if conflicted:
+        recommendations.append(f"Resolve merge conflicts on branch(es): {', '.join(conflicted)}.")
+
+    healthy = git_ok and git_user_set and mesh_ok and gitignore_ok and len(conflicted) == 0
+    payload = {
+        "healthy": healthy,
+        "workspace": str(repo_root),
+        "checks": checks,
+        "recommendations": recommendations,
+    }
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
 def main() -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="ColabWithGemini synchronization CLI & hook handler")
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["inject", "emit", "request", "status", "init"],
+        choices=["inject", "emit", "request", "status", "init", "doctor"],
         help="Execution mode",
     )
     parser.add_argument("--workspace", help="Override workspace / git repository root path")
@@ -650,6 +710,8 @@ def main() -> int:
             ok, msg = init_colab_mesh(repo_root)
             sys.stdout.write(json.dumps({"ok": ok, "workspace": str(repo_root), "message": msg}, indent=2) + "\n")
             return 0 if ok else 1
+        if args.mode == "doctor":
+            return mode_doctor(args.workspace)
         return 1
     except Exception as exc:
         print(f"[colabwithgemini] fail-open error in mode={args.mode}: {exc}", file=sys.stderr)
@@ -659,6 +721,8 @@ def main() -> int:
         if args.mode == "emit":
             sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
             return 0
+        if args.mode == "doctor":
+            return mode_doctor(args.workspace)
         return 1
 
 

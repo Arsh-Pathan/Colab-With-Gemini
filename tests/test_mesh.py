@@ -216,6 +216,9 @@ class MeshSystemTests(unittest.TestCase):
                 self.assertFalse(daemon.is_enabled())
                 status = json.loads(daemon.status_file_path.read_text(encoding="utf-8"))
                 self.assertEqual(status["state"], "Paused")
+                state_after_pause = mesh_core.load_mesh_state(repo)
+                self.assertEqual(len(state_after_pause.open_requests), 1)
+                self.assertTrue(any(e.get("type") == "CLAIM_RELEASED" for e in state_after_pause.events))
 
             # Test max_turns cap
             daemon2 = AutopilotDaemon(repo_root=repo, max_turns=1, dry_run=True)
@@ -586,6 +589,47 @@ class MeshSystemTests(unittest.TestCase):
                 ap_off = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "toggle_autopilot", "enabled": False})
                 self.assertFalse(ap_off["structuredContent"]["autopilot"]["enabled"])
                 self.assertEqual(ap_off["structuredContent"]["autopilot"]["state"], "Stopped")
+
+    def test_doctor_mode_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "diag_repo"
+            _init_repo(repo, "alice")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # Before opting in: healthy is False and recommendations guide setup (without mutating disk)
+            doc_before = subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "doctor", "--workspace", str(repo)],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            report1 = json.loads(doc_before.stdout)
+            self.assertFalse(report1["healthy"])
+            self.assertFalse((repo / ".antigravity-mesh").exists())
+            self.assertTrue(len(report1["recommendations"]) >= 1)
+
+            # Initialize mesh & switch to agent/alice -> healthy becomes True
+            subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "init", "--workspace", str(repo)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "agent/alice"], check=True, capture_output=True)
+            doc_after = subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "doctor", "--workspace", str(repo)],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            report2 = json.loads(doc_after.stdout)
+            self.assertTrue(report2["healthy"])
+            checks_map = {c["name"]: c["ok"] for c in report2["checks"]}
+            self.assertTrue(checks_map["is_git_repo"])
+            self.assertTrue(checks_map["mesh_initialized"])
+            self.assertTrue(checks_map["mesh_gitignore"])
+            self.assertTrue(checks_map["on_agent_branch"])
 
 
 if __name__ == "__main__":
