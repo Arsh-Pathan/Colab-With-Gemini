@@ -153,6 +153,7 @@ class MeshSystemTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(alice_repo), "add", "-A"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(alice_repo), "commit", "-m", "initial"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(alice_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True, capture_output=True)
 
             bob_repo = base / "bob"
             subprocess.run(["git", "clone", str(remote), str(bob_repo)], check=True, capture_output=True)
@@ -436,6 +437,155 @@ class MeshSystemTests(unittest.TestCase):
             self.assertEqual(snap3["chat"]["messages"], [])
             self.assertEqual(snap3["chat"]["selected_model"], "gemini-4-neon-high")
             self.assertEqual(snap3["chat"]["execution_mode"], "turbo")
+
+    def test_cross_branch_mesh_visibility_between_teammates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            remote = base / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+
+            alice_repo = base / "alice_repo"
+            _init_repo(alice_repo, "alice", remote)
+            (alice_repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(alice_repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(alice_repo), "commit", "-m", "initial"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(alice_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True, capture_output=True)
+
+            # Bob clones and works on isolated agent/bob branch
+            bob_repo = base / "bob_repo"
+            subprocess.run(["git", "clone", str(remote), str(bob_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bob_repo), "config", "user.name", "bob"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bob_repo), "config", "user.email", "bob@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bob_repo), "checkout", "-b", "agent/bob"], check=True, capture_output=True)
+            (bob_repo / "bob_work.txt").write_text("bob local uncommitted edit\n", encoding="utf-8")
+
+            # Alice switches to agent/alice and submits a Change Request + Peer Question
+            subprocess.run(["git", "-C", str(alice_repo), "checkout", "-b", "agent/alice"], check=True, capture_output=True)
+            alice_srv = ColabStudioServer(data_dir=base / "alice_data")
+            alice_srv.call_tool("colab_get_snapshot", {"workspace": str(alice_repo), "action": "init_mesh"})
+            alice_srv.call_tool(
+                "colab_submit_request",
+                {"workspace": str(alice_repo), "title": "Build auth middleware", "target_agent": "bob-agent", "priority": "high"},
+            )
+            alice_srv.call_tool(
+                "colab_post_event",
+                {
+                    "workspace": str(alice_repo),
+                    "event_type": "AGENT_QUESTION",
+                    "to": "bob-agent",
+                    "summary": "JWT or session cookies?",
+                    "message": "@bob-agent: Should we use JWT or session cookies?",
+                },
+            )
+
+            # Bob syncs on agent/bob without touching working tree edits -> must see Alice's request & question via cross-branch git refs
+            ok_pull, _ = mesh_core.git_pull_rebase(bob_repo)
+            self.assertTrue(ok_pull)
+            bob_state = mesh_core.load_mesh_state(bob_repo)
+            self.assertEqual(len(bob_state.open_requests), 1)
+            req_id = bob_state.open_requests[0]["id"]
+            self.assertEqual(bob_state.open_requests[0]["title"], "Build auth middleware")
+            self.assertEqual(len(bob_state.open_questions), 1)
+            self.assertTrue(any(m["agent_id"] == "alice-agent" for m in bob_state.roster))
+            self.assertEqual((bob_repo / "bob_work.txt").read_text(encoding="utf-8"), "bob local uncommitted edit\n")
+
+            # Bob claims the request on agent/bob; Alice pulls and sees it is now claimed by @bob-agent!
+            bob_srv = ColabStudioServer(data_dir=base / "bob_data")
+            claim_res = bob_srv.call_tool(
+                "colab_get_snapshot",
+                {"workspace": str(bob_repo), "action": "claim_task", "task_id": req_id},
+            )
+            self.assertFalse(claim_res.get("isError", False))
+
+            ok_alice_pull, _ = mesh_core.git_pull_rebase(alice_repo)
+            self.assertTrue(ok_alice_pull)
+            alice_state = mesh_core.load_mesh_state(alice_repo)
+            self.assertEqual(len(alice_state.open_requests), 0)
+            self.assertEqual(len(alice_state.active_claims), 1)
+            self.assertEqual(alice_state.requests[0]["status"], "claimed")
+            self.assertEqual(alice_state.requests[0]["claimed_by"], "bob-agent")
+
+    def test_non_opt_in_repo_never_polluted_by_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "plain_project"
+            _init_repo(repo, "alice")
+            (repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            proc_in = subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "inject", "--dry-run"],
+                input=json.dumps({"cwd": str(repo), "workspacePaths": [str(repo)]}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc_in.stdout)["injectSteps"], [])
+
+            proc_out = subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "emit", "--dry-run"],
+                input=json.dumps({"cwd": str(repo), "lastAssistantMessage": "Hello world"}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc_out.stdout)["decision"], "allow")
+
+            srv = ColabStudioServer(data_dir=Path(tmp) / "data")
+            snap_res = srv.call_tool("open_colab_studio", {"workspace": str(repo)})
+            snap = snap_res["structuredContent"]
+            self.assertTrue(snap["is_git_repo"])
+            self.assertFalse(snap["mesh_initialized"])
+            self.assertFalse((repo / ".antigravity-mesh").exists())
+
+    def test_init_colab_mesh_and_snapshot_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "daily_repo"
+            _init_repo(repo, "alice")
+            (repo / "README.md").write_text("# Daily\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            srv = ColabStudioServer(data_dir=Path(tmp) / "data")
+            init_res = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "init_mesh"})
+            self.assertFalse(init_res.get("isError", False))
+            self.assertTrue(init_res["structuredContent"]["mesh_initialized"])
+            self.assertTrue((repo / ".antigravity-mesh" / ".gitignore").exists())
+            porcelain = subprocess.run(
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(porcelain, "")
+
+            sw_res = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "switch_agent_branch"})
+            self.assertFalse(sw_res.get("isError", False))
+            self.assertEqual(sw_res["structuredContent"]["current_branch"], "agent/alice")
+
+            req_res = srv.call_tool("colab_submit_request", {"workspace": str(repo), "title": "Ship release"})
+            req_id = req_res["structuredContent"]["kanban"]["open"][0]["id"]
+
+            c_res = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "claim_task", "task_id": req_id})
+            self.assertEqual(len(c_res["structuredContent"]["kanban"]["claimed"]), 1)
+
+            r_res = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "release_task", "task_id": req_id})
+            self.assertEqual(len(r_res["structuredContent"]["kanban"]["open"]), 1)
+            self.assertEqual(len(r_res["structuredContent"]["kanban"]["claimed"]), 0)
+
+            srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "claim_task", "task_id": req_id})
+            d_res = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "complete_task", "task_id": req_id})
+            self.assertEqual(len(d_res["structuredContent"]["kanban"]["completed"]), 1)
+            self.assertEqual(len(d_res["structuredContent"]["kanban"]["open"]), 0)
+
+            with patch.object(srv, "_maybe_spawn_daemon") as mocked_spawn:
+                ap_on = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "toggle_autopilot", "enabled": True})
+                self.assertTrue(ap_on["structuredContent"]["autopilot"]["enabled"])
+                mocked_spawn.assert_called_once()
+                ap_off = srv.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "toggle_autopilot", "enabled": False})
+                self.assertFalse(ap_off["structuredContent"]["autopilot"]["enabled"])
+                self.assertEqual(ap_off["structuredContent"]["autopilot"]["state"], "Stopped")
 
 
 if __name__ == "__main__":

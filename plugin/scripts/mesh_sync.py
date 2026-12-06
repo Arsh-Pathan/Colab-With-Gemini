@@ -46,6 +46,8 @@ from mesh_core import (  # noqa: E402
     get_git_user,
     git_commit_and_push_paths,
     git_pull_rebase,
+    init_colab_mesh,
+    is_mesh_initialized,
     load_mesh_state,
     sort_requests_for_agent,
     utc_now_iso,
@@ -413,6 +415,10 @@ def _record_active_workspace(repo_root: Path) -> None:
 
 def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: bool) -> int:
     repo_root = resolve_repo_root(stdin_payload, workspace)
+    if not is_mesh_initialized(repo_root):
+        sys.stdout.write(json.dumps({"injectSteps": []}) + "\n")
+        sys.stdout.flush()
+        return 0
     ensure_mesh_dirs(repo_root)
     if not dry_run:
         _record_active_workspace(repo_root)
@@ -447,6 +453,10 @@ def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run
 
 def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: bool) -> int:
     repo_root = resolve_repo_root(stdin_payload, workspace)
+    if not is_mesh_initialized(repo_root):
+        sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+        sys.stdout.flush()
+        return 0
     dirs = ensure_mesh_dirs(repo_root)
     if not dry_run:
         _record_active_workspace(repo_root)
@@ -600,7 +610,7 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["inject", "emit", "request", "status"],
+        choices=["inject", "emit", "request", "status", "init"],
         help="Execution mode",
     )
     parser.add_argument("--workspace", help="Override workspace / git repository root path")
@@ -635,6 +645,11 @@ def main() -> int:
             )
         if args.mode == "status":
             return mode_status(args.workspace)
+        if args.mode == "init":
+            repo_root = find_repo_root(Path(args.workspace) if args.workspace else Path.cwd())
+            ok, msg = init_colab_mesh(repo_root)
+            sys.stdout.write(json.dumps({"ok": ok, "workspace": str(repo_root), "message": msg}, indent=2) + "\n")
+            return 0 if ok else 1
         return 1
     except Exception as exc:
         print(f"[colabwithgemini] fail-open error in mode={args.mode}: {exc}", file=sys.stderr)

@@ -16,8 +16,12 @@
 
 ## What Makes Colab With Gemini 2.0 Special
 
-- **Native Antigravity Chat + Colab Agents Right Panel (`ui://colabwithgemini/studio.html`):** Chat naturally with any installed Antigravity model (`Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Orchestrator`, `Claude 5.5`) using custom dark Model &amp; Execution Mode (`Turbo`, `Auto`, `Accept Edits`, `Plan`) selectors and Markdown code blocks—while `@mentioning` teammates syncs directly to `.antigravity-mesh/`.
-- **Dedicated Right-Hand Colab Agents Rail:** View connected teammates (`Agents`), manage shared change requests &amp; peer questions (`Tasks`), inspect conflict-checked `agent/*` branches (`Branches`), toggle **Autopilot**, or copy a 1-click **Invite Teammate** prompt without leaving the chat.
+- **Native Antigravity Chat + Colab Agents Right Panel (`ui://colabwithgemini/studio.html`):** Works in two seamless modes:
+  1. **Inside Any Normal Project Conversation (`Colab Studio` Side Pane):** Automatically adapts into a dedicated right-hand **Colab Agents** panel wired straight into your active chat via `Ask in Chat`, `Run`, `Answer in Chat`, and `Pin` context buttons.
+  2. **Global Standalone Workspace (`Colab With Gemini` Left Sidebar):** Full 2-column chat with custom dark **Model** (`Gemini 4`, `Orchestrator`, `Claude`) & **Execution Mode** (`Turbo`, `Auto`, `Accept Edits`, `Plan`) selectors alongside the **Colab Agents** panel.
+- **Cross-Branch Real-Time Visibility:** Teammates work on isolated `agent/<git_user>` branches without touching `main` or rebasing code branches together—Colab With Gemini reads immutable `.antigravity-mesh/` JSON records across all `origin/agent/*` and `main` refs directly in memory after `git fetch`.
+- **Zero-Pollution Opt-In Per Repository:** Installing the plugin globally never pollutes unrelated projects—hooks stay dormant until you click **`Enable Colab`** (or run `mesh_sync.py --mode init`) in a repository, and `.antigravity-mesh/.gitignore` automatically keeps local Autopilot/state files untracked.
+- **1-Click Daily Workflows:** Claim open requests, mark claimed tasks `Done` or `Release` them, reply inline to `@agent` questions, switch safely off `main` to `agent/<user>`, preview `git merge-tree` conflicts, and copy a 1-click teammate **Invite** prompt.
 - **Gemini Aurora Personas:** Every teammate deterministically receives a signature Gemini color aura & role (*Sapphire Spark*, *Cosmic Iris*, *Coral Nova*, *Mint Pulse*, *Solar Flare*, *Cyan Orbit*) across Chat banners, Studio cards, and the VS Code sidebar.
 - **Production-Grade Reliability:**
   - **Zero Merge Conflicts:** Immutable `<timestamp_ms>-<git_user>-<short_uuid>.json` records in `.antigravity-mesh/{requests,claims,events}/` committed via isolated temporary `GIT_INDEX_FILE`s.
@@ -96,27 +100,29 @@
 
 ---
 
-## 1. Install & Open in Google Antigravity
+## 1. Quick Install (1 Command)
 
-### Validate & Install the Plugin
-```bash
-agy plugin validate ./plugin --strict
-agy plugin install ./plugin
-agy plugin enable colabwithgemini
-agy plugin list
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/Arsh-Pathan/Colab-With-Gemini.git
+cd Colab-With-Gemini
+.\install.ps1
 ```
-*(Or copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so every teammate gets it automatically on `git clone`.)*
 
-> **Windows Note:** If `agy plugin install ./plugin` hits `Access is denied` during `rename ...\.install-...\plugin`, copy the plugin directory directly and enable it:
-> ```bat
-> xcopy /E /I /Y ".\plugin" "%USERPROFILE%\.gemini\config\plugins\colabwithgemini"
-> agy plugin enable colabwithgemini
-> agy plugin list
-> ```
+### macOS / Linux
+```bash
+git clone https://github.com/Arsh-Pathan/Colab-With-Gemini.git
+cd Colab-With-Gemini
+chmod +x install.sh && ./install.sh
+```
 
-### Launch the Custom Studio UI
-- **In Chat:** Ask *"Open ColabWithGemini Studio"* (calls `open_colab_studio`), or click **Colab Studio** from the Side Pane **`+`** menu / **ColabWithGemini** in the Left Sidebar.
-- **Invite a Teammate:** Click **`Invite`** in the Studio header (or call `colab_copy_invite`) to copy a ready-to-paste setup & onboarding prompt to your clipboard and send it to a teammate.
+*(Alternatively, copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so teammates receive it automatically on `git clone`.)*
+
+### Daily Team Workflow
+1. Open any Git project in Antigravity and ask **"Open Colab Studio"** (or click **Colab Studio** in the right side pane / **Colab With Gemini** in the left sidebar).
+2. Click **`Enable Colab`** once per repository (adds `.antigravity-mesh/.gitignore` cleanly) and click **`Use agent/<your_user>`** if you are on `main`.
+3. Click **`Invite`** to copy an onboarding prompt for your teammates.
+4. Click **`Sync`** anytime to fetch teammates' `origin/agent/*` branches—new requests, claims, questions, and branch conflict checks appear immediately without modifying your code!
 
 ---
 

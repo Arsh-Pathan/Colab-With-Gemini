@@ -117,6 +117,8 @@ interface StudioSnapshot {
   workspace_root: string;
   workspace_name: string;
   is_git_repo?: boolean;
+  mesh_initialized?: boolean;
+  has_origin?: boolean;
   recent_workspaces?: string[];
   origin_url?: string;
   invite_prompt?: string;
@@ -185,6 +187,8 @@ let taskFormDesc = '';
 let inviteModalOpen = false;
 let workspaceModalOpen = false;
 let inviteNoteDraft = '';
+let replyingQuestionId: string | null = null;
+let replyDraft = '';
 let busyLabel: string | null = null;
 let canSendMessage = false;
 let canUpdateContext = false;
@@ -919,7 +923,27 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
               : ''
           }
         </div>`
-      : '';
+      : s.mesh_initialized === false
+        ? `<div class="mesh-mini-item" style="border-color:rgba(66,133,244,0.35)">
+            <div style="font-size:12px;font-weight:600;color:var(--ag-accent)">Enable Colab in ${esc(s.workspace_name)}</div>
+            <div class="muted-xs">Create <code>.antigravity-mesh/</code> to share tasks, Q&amp;A, and branches with teammates cleanly.</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="mini-pill-btn active" data-snapshot-action="init_mesh">${ICONS.plus}<span>Enable Colab</span></button>
+              ${
+                s.current_branch === s.main_branch
+                  ? `<button type="button" class="mini-pill-btn" data-snapshot-action="switch_agent_branch">Switch to ${esc(s.recommended_branch)}</button>`
+                  : ''
+              }
+            </div>
+          </div>`
+        : s.current_branch === s.main_branch
+          ? `<div class="mesh-mini-item">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <span class="muted-xs">On <code>${esc(s.main_branch)}</code></span>
+                <button type="button" class="mini-pill-btn" data-snapshot-action="switch_agent_branch">Use ${esc(s.recommended_branch)}</button>
+              </div>
+            </div>`
+          : '';
 
   const rosterHtml = s.roster
     .map((m) => {
@@ -1039,6 +1063,19 @@ function renderRightTasksTab(s: StudioSnapshot): string {
 
   const renderTaskCard = (c: KanbanCard, statusLabel: string) => {
     const prompt = `Claim and implement request ${c.id} ("${c.title}: ${c.description || ''}") on branch ${s.recommended_branch}, run tests, and emit TASK_COMPLETED.`;
+    const isClaimedBySelf = statusLabel === 'In Progress' && c.claimed_by === s.agent_id;
+    const actionsHtml =
+      statusLabel === 'Open'
+        ? `<div style="display:flex;gap:4px">
+             <button type="button" class="mini-pill-btn" data-task-action="claim_task" data-task-id="${esc(c.id)}">Claim</button>
+             <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(prompt)}">${ICONS.play}<span>Run</span></button>
+           </div>`
+        : isClaimedBySelf
+          ? `<div style="display:flex;gap:4px">
+               <button type="button" class="mini-pill-btn active" data-task-action="complete_task" data-task-id="${esc(c.id)}">${ICONS.check}<span>Done</span></button>
+               <button type="button" class="mini-pill-btn" data-task-action="release_task" data-task-id="${esc(c.id)}">Release</button>
+             </div>`
+          : '';
     return `<div class="mesh-mini-item">
       <div class="mesh-mini-head">
         <span class="tiny-badge prio-${esc(c.priority)}">${esc(c.priority)}</span>
@@ -1046,13 +1083,9 @@ function renderRightTasksTab(s: StudioSnapshot): string {
       </div>
       <div style="font-size:12.5px;font-weight:600;color:var(--ag-fg)">${esc(c.title)}</div>
       ${c.description && c.description !== c.title ? `<div class="mesh-mini-msg">${esc(stripMarkdown(c.description))}</div>` : ''}
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px;gap:6px">
         <span class="tiny-badge ${statusLabel === 'Completed' ? 'ok' : ''}">${esc(statusLabel)}</span>
-        ${
-          statusLabel === 'Open'
-            ? `<button type="button" class="mini-pill-btn" data-run-in-chat="${esc(prompt)}">${ICONS.play}<span>Run in Chat</span></button>`
-            : ''
-        }
+        ${actionsHtml}
       </div>
     </div>`;
   };
@@ -1067,13 +1100,27 @@ function renderRightTasksTab(s: StudioSnapshot): string {
     ${inlineFormHtml}
     ${openQuestions.length > 0 ? `<div class="panel-section-label">Peer Questions (${openQuestions.length})</div>` : ''}
     ${openQuestions
-      .map(
-        (q) => `<div class="mesh-mini-item">
+      .map((q) => {
+        const isReplying = replyingQuestionId === q.id;
+        return `<div class="mesh-mini-item">
           <div class="mesh-mini-head"><span>@${esc(q.agent_id)} → @${esc(q.to)}</span><span class="tiny-badge warn">question</span></div>
           <div class="mesh-mini-msg">${esc(stripMarkdown(q.message || q.summary))}</div>
-          <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Answer peer question ${q.id} from @${q.agent_id}: "${q.message}" and emit an AGENT_ANSWER mesh-event.`)}">Answer in Chat</button>
-        </div>`,
-      )
+          ${
+            isReplying
+              ? `<form class="panel-inline-form" data-reply-form="${esc(q.id)}" data-reply-to-agent="${esc(q.agent_id)}" style="margin-top:4px">
+                  <input type="text" class="inline-input" id="replyInput-${esc(q.id)}" value="${esc(replyDraft)}" placeholder="Type reply to @${esc(q.agent_id)}..." />
+                  <div style="display:flex;gap:5px">
+                    <button type="submit" class="mini-pill-btn grow active">Send Reply</button>
+                    <button type="button" class="mini-pill-btn" data-cancel-reply>Cancel</button>
+                  </div>
+                </form>`
+              : `<div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <button type="button" class="mini-pill-btn" data-open-reply="${esc(q.id)}">Reply</button>
+                  <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Answer peer question ${q.id} from @${q.agent_id}: "${q.message}" and emit an AGENT_ANSWER mesh-event.`)}">Answer in Chat</button>
+                </div>`
+          }
+        </div>`;
+      })
       .join('')}
     <div class="panel-section-label">Open (${s.kanban.open.length})</div>
     ${s.kanban.open.length === 0 ? `<div class="muted-xs">No open requests</div>` : s.kanban.open.map((c) => renderTaskCard(c, 'Open')).join('')}
@@ -1084,12 +1131,22 @@ function renderRightTasksTab(s: StudioSnapshot): string {
 }
 
 function renderRightBranchesTab(s: StudioSnapshot): string {
+  const mainNudge =
+    s.is_git_repo && s.current_branch === s.main_branch
+      ? `<div class="mesh-mini-item" style="border-color:rgba(216,181,84,0.3)">
+          <div style="font-size:12px;font-weight:600;color:var(--ag-fg)">Isolate edits on your branch</div>
+          <div class="muted-xs">You are currently on <code>${esc(s.main_branch)}</code>. Switch to <code>${esc(s.recommended_branch)}</code> so teammates stay conflict-free.</div>
+          <button type="button" class="mini-pill-btn active" data-snapshot-action="switch_agent_branch">Switch to ${esc(s.recommended_branch)}</button>
+        </div>`
+      : '';
+
   if (!s.branches || s.branches.length === 0) {
-    return `<div class="muted-xs" style="padding:20px 8px;text-align:center">
+    return `${mainNudge}<div class="muted-xs" style="padding:20px 8px;text-align:center">
       No active <code>agent/*</code> branches yet. Agents isolate edits on <code>agent/&lt;user&gt;</code> so <code>${esc(s.main_branch)}</code> stays clean.
     </div>`;
   }
   return `
+    ${mainNudge}
     <div class="panel-section-label">Isolated Agent Branches</div>
     ${s.branches
       .map(
@@ -1101,6 +1158,11 @@ function renderRightBranchesTab(s: StudioSnapshot): string {
               <div class="agent-sub">+${b.ahead} ahead / -${b.behind} behind ${esc(s.main_branch)}</div>
             </div>
           </div>
+          ${
+            !b.clean_merge && b.conflicts && b.conflicts.length > 0
+              ? `<div class="muted-xs" style="color:var(--ag-error)">Conflicts: ${esc(b.conflicts.slice(0, 3).join(', '))}</div>`
+              : ''
+          }
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
             ${b.clean_merge ? '<span class="tiny-badge ok">clean merge</span>' : '<span class="tiny-badge err">conflict</span>'}
             <button type="button" class="mini-pill-btn" data-merge-branch="${esc(b.branch)}" ${!b.clean_merge || b.ahead === 0 ? 'disabled' : ''}>
@@ -1703,6 +1765,66 @@ function bindHandlers(): void {
       if (br) void invokeServerTool('colab_merge_branch', { branch: br });
     });
   });
+
+  document.querySelectorAll<HTMLElement>('[data-snapshot-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const action = btn.dataset.snapshotAction;
+      if (!action) return;
+      void invokeServerTool('colab_get_snapshot', { action, tab: rightTab });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-task-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const action = btn.dataset.taskAction;
+      const taskId = btn.dataset.taskId;
+      if (!action || !taskId) return;
+      void invokeServerTool('colab_get_snapshot', { action, task_id: taskId, tab: 'tasks' });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-open-reply]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      replyingQuestionId = btn.dataset.openReply || null;
+      replyDraft = '';
+      renderApp();
+      if (replyingQuestionId) {
+        (document.getElementById(`replyInput-${replyingQuestionId}`) as HTMLInputElement | null)?.focus();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-cancel-reply]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      replyingQuestionId = null;
+      replyDraft = '';
+      renderApp();
+    });
+  });
+
+  if (replyingQuestionId) {
+    const qid = replyingQuestionId;
+    const inp = document.getElementById(`replyInput-${qid}`) as HTMLInputElement | null;
+    inp?.addEventListener('input', () => {
+      replyDraft = inp.value;
+    });
+    const form = document.querySelector<HTMLFormElement>(`[data-reply-form="${qid}"]`);
+    form?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = replyDraft.trim();
+      const toAgent = form.dataset.replyToAgent || 'all';
+      if (!text) return;
+      replyingQuestionId = null;
+      replyDraft = '';
+      void invokeServerTool('colab_post_event', {
+        event_type: 'AGENT_ANSWER',
+        to: toAgent,
+        question_id: qid,
+        summary: text.slice(0, 180),
+        message: text,
+      });
+    });
+  }
 }
 
 document.addEventListener('click', () => {
@@ -1733,10 +1855,13 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 const DEMO_SNAPSHOT: StudioSnapshot = {
-  workspace_root: 'C:/Projects/WithGemini',
-  workspace_name: 'WithGemini',
-  recent_workspaces: ['C:/Projects/WithGemini'],
-  origin_url: 'https://github.com/Arsh-Pathan/With-Gemini.git',
+  workspace_root: 'C:/Projects/Colab-With-Gemini',
+  workspace_name: 'Colab-With-Gemini',
+  is_git_repo: true,
+  mesh_initialized: true,
+  has_origin: true,
+  recent_workspaces: ['C:/Projects/Colab-With-Gemini'],
+  origin_url: 'https://github.com/Arsh-Pathan/Colab-With-Gemini.git',
   git_user: 'arsh-pathan',
   agent_id: 'arsh-pathan-agent',
   persona: { key: 'sapphire', title: 'Sapphire', role: 'Lead', primary: '#4285F4', accent: '#A8C7FA', glow: 'transparent', glyph: '' },

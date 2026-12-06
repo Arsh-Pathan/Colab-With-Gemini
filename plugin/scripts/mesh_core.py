@@ -254,7 +254,17 @@ def get_main_branch(repo_root: Path) -> str:
     return "main"
 
 
+def is_git_repo(repo_root: Path) -> bool:
+    return (repo_root / ".git").exists()
+
+
+def is_mesh_initialized(repo_root: Path) -> bool:
+    return (repo_root / MESH_DIR_NAME).is_dir()
+
+
 def has_commits(repo_root: Path) -> bool:
+    if not is_git_repo(repo_root):
+        return False
     proc = run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
     return proc.returncode == 0
 
@@ -304,7 +314,36 @@ def ensure_mesh_dirs(repo_root: Path) -> Dict[str, Path]:
     dirs = get_mesh_dirs(repo_root)
     for key in ("base", "events", "requests", "claims"):
         dirs[key].mkdir(parents=True, exist_ok=True)
+    gitignore_path = dirs["base"] / ".gitignore"
+    if not gitignore_path.exists():
+        gitignore_path.write_text(
+            "# Local machine-only Colab With Gemini state (never committed)\n"
+            ".autopilot_enabled\n"
+            ".autopilot_status.json\n"
+            ".emit_state.json\n"
+            ".tmp-*.json\n",
+            encoding="utf-8",
+            newline="\n",
+        )
     return dirs
+
+
+def init_colab_mesh(repo_root: Path) -> Tuple[bool, str]:
+    """Explicitly initialize `.antigravity-mesh/` for a workspace without touching unrelated edits."""
+    dirs = ensure_mesh_dirs(repo_root)
+    gitignore_path = dirs["base"] / ".gitignore"
+    if not is_git_repo(repo_root):
+        return True, f"Initialized local mesh folder in {repo_root.name} (initialize Git to sync with teammates)."
+    if not has_commits(repo_root):
+        return True, f"Initialized {MESH_DIR_NAME}/ in {repo_root.name} (create your first Git commit to push)."
+    ok, msg = _commit_isolated_paths(
+        repo_root,
+        [gitignore_path.resolve().relative_to(repo_root.resolve()).as_posix()],
+        "mesh(init): enable Colab With Gemini mesh",
+    )
+    if not ok:
+        return True, f"Initialized {MESH_DIR_NAME}/ locally ({msg})."
+    return True, f"Colab With Gemini enabled for {repo_root.name}."
 
 
 def unique_filename(git_user: str, timestamp_ms: Optional[int] = None) -> str:
@@ -347,26 +386,22 @@ def write_immutable_record(
 
 
 def git_pull_rebase(repo_root: Path, branch: Optional[str] = None) -> Tuple[bool, str]:
-    """Pull latest changes via `git pull --rebase --autostash` safely."""
+    """Pull latest changes via `git pull --rebase --autostash` and fetch all teammate agent/* refs."""
+    if not is_git_repo(repo_root):
+        return False, "This folder is not a Git repository yet."
     if not has_origin_remote(repo_root):
         return True, "No origin remote configured; using local mesh state."
-    if not has_commits(repo_root):
-        return True, "Repository has no commits yet; skipping pull."
 
     target_branch = branch or get_current_branch(repo_root)
     fetch_proc = run_git(repo_root, ["fetch", "origin", "--prune"], timeout=30)
     if fetch_proc.returncode != 0:
         return False, f"git fetch failed: {fetch_proc.stderr.strip()}"
 
+    if not has_commits(repo_root):
+        return True, "Fetched remote refs (local repository has no commits yet)."
+
     if not remote_branch_exists(repo_root, target_branch):
-        main_branch = get_main_branch(repo_root)
-        if target_branch != main_branch and remote_branch_exists(repo_root, main_branch):
-            mesh_checkout = run_git(
-                repo_root, ["checkout", f"origin/{main_branch}", "--", MESH_DIR_NAME]
-            )
-            if mesh_checkout.returncode == 0:
-                return True, f"Synced {MESH_DIR_NAME}/ from origin/{main_branch} (branch {target_branch} not pushed yet)."
-        return True, f"Remote branch origin/{target_branch} does not exist yet."
+        return True, f"Synced teammate refs from origin (branch {target_branch} not pushed yet)."
 
     pull_proc = run_git(
         repo_root,
@@ -376,7 +411,7 @@ def git_pull_rebase(repo_root: Path, branch: Optional[str] = None) -> Tuple[bool
     if pull_proc.returncode != 0:
         run_git(repo_root, ["rebase", "--abort"])
         return False, f"git pull --rebase failed: {pull_proc.stderr.strip() or pull_proc.stdout.strip()}"
-    return True, pull_proc.stdout.strip() or f"Pulled origin/{target_branch} cleanly."
+    return True, pull_proc.stdout.strip() or f"Synced origin/{target_branch} and teammate branches."
 
 
 def _commit_isolated_paths(repo_root: Path, rel_paths: List[str], message: str) -> Tuple[bool, str]:
@@ -722,9 +757,127 @@ def build_roster(
     return roster_list
 
 
+def _read_cross_branch_mesh_records(
+    repo_root: Path,
+    seen_by_subdir: Dict[str, set[str]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Read immutable `.antigravity-mesh/{requests,claims,events}/*.json` records from
+    local and remote `main`/`master`/`agent/*` refs in memory (zero working-tree edits).
+    Teammates on isolated `agent/<user>` branches immediately see each other's
+    requests, claims, questions, handoffs, and presence after `git fetch`.
+    """
+    collected: Dict[str, List[Dict[str, Any]]] = {
+        REQUESTS_SUBDIR: [],
+        CLAIMS_SUBDIR: [],
+        EVENTS_SUBDIR: [],
+    }
+    if not is_git_repo(repo_root):
+        return collected
+
+    refs_proc = run_git(
+        repo_root,
+        [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/main",
+            "refs/heads/master",
+            "refs/heads/agent/",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/remotes/origin/agent/",
+        ],
+        timeout=15,
+    )
+    if refs_proc.returncode != 0 or not refs_proc.stdout.strip():
+        return collected
+
+    blobs_to_read: List[Tuple[str, str, str]] = []
+    prefix = f"{MESH_DIR_NAME}/"
+    for ref in [ln.strip() for ln in refs_proc.stdout.splitlines() if ln.strip()]:
+        ls_proc = run_git(
+            repo_root,
+            ["ls-tree", "-r", "--format=%(objectname)\t%(path)", ref, "--", MESH_DIR_NAME],
+            timeout=15,
+        )
+        if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+            continue
+        for line in ls_proc.stdout.splitlines():
+            if "\t" not in line:
+                continue
+            oid, rel_path = line.split("\t", 1)
+            if not rel_path.startswith(prefix) or not rel_path.lower().endswith(".json"):
+                continue
+            parts = rel_path.split("/")
+            if len(parts) != 3:
+                continue
+            subdir, fname = parts[1], parts[2]
+            if subdir not in collected or fname.startswith("."):
+                continue
+            if fname in seen_by_subdir[subdir]:
+                continue
+            seen_by_subdir[subdir].add(fname)
+            blobs_to_read.append((oid.strip(), subdir, fname))
+
+    if not blobs_to_read:
+        return collected
+
+    batch_input = ("\n".join(oid for oid, _, _ in blobs_to_read) + "\n").encode("utf-8")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "--batch"],
+            input=batch_input,
+            capture_output=True,
+            timeout=25,
+        )
+    except Exception:
+        return collected
+
+    if proc.returncode != 0 or not proc.stdout:
+        return collected
+
+    buf = proc.stdout
+    pos = 0
+    total = len(buf)
+    for _oid, subdir, fname in blobs_to_read:
+        if pos >= total:
+            break
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace").strip()
+        pos = nl + 1
+        hparts = header.split()
+        if len(hparts) < 3 or hparts[1] != "blob" or not hparts[2].isdigit():
+            continue
+        size = int(hparts[2])
+        raw_blob = buf[pos : pos + size]
+        pos += size
+        if pos < total and buf[pos : pos + 1] == b"\r":
+            pos += 1
+        if pos < total and buf[pos : pos + 1] == b"\n":
+            pos += 1
+        try:
+            data = json.loads(raw_blob.decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            stem = fname[:-5] if fname.lower().endswith(".json") else fname
+            data.setdefault("id", stem)
+            data["_filename"] = fname
+            data["_source"] = "git-ref"
+            if "timestamp_ms" not in data:
+                ts_prefix = stem.split("-", 1)[0]
+                data["timestamp_ms"] = int(ts_prefix) if ts_prefix.isdigit() else 0
+            collected[subdir].append(data)
+        except Exception:
+            continue
+
+    return collected
+
+
 def load_mesh_state(repo_root: Path, reference_ms: Optional[int] = None) -> MeshState:
     ref_ms = reference_ms if reference_ms is not None else now_ms()
-    dirs = ensure_mesh_dirs(repo_root)
+    dirs = get_mesh_dirs(repo_root)
     git_user = get_git_user(repo_root)
     agent_id = get_agent_id(git_user)
     current_branch = get_current_branch(repo_root)
@@ -733,6 +886,22 @@ def load_mesh_state(repo_root: Path, reference_ms: Optional[int] = None) -> Mesh
     requests = _read_json_records(dirs["requests"])
     claims = _read_json_records(dirs["claims"])
     events = _read_json_records(dirs["events"])
+
+    seen_by_subdir: Dict[str, set[str]] = {
+        REQUESTS_SUBDIR: {str(r.get("_filename") or "") for r in requests},
+        CLAIMS_SUBDIR: {str(c.get("_filename") or "") for c in claims},
+        EVENTS_SUBDIR: {str(e.get("_filename") or "") for e in events},
+    }
+    remote_records = _read_cross_branch_mesh_records(repo_root, seen_by_subdir)
+    if remote_records[REQUESTS_SUBDIR]:
+        requests.extend(remote_records[REQUESTS_SUBDIR])
+        requests.sort(key=lambda r: (int(r.get("timestamp_ms", 0)), str(r.get("_filename", ""))))
+    if remote_records[CLAIMS_SUBDIR]:
+        claims.extend(remote_records[CLAIMS_SUBDIR])
+        claims.sort(key=lambda r: (int(r.get("timestamp_ms", 0)), str(r.get("_filename", ""))))
+    if remote_records[EVENTS_SUBDIR]:
+        events.extend(remote_records[EVENTS_SUBDIR])
+        events.sort(key=lambda r: (int(r.get("timestamp_ms", 0)), str(r.get("_filename", ""))))
 
     last_activity_by_agent: Dict[str, int] = {}
     released_targets_by_agent: set[Tuple[str, str]] = set()
@@ -921,6 +1090,9 @@ def merge_agent_branch_into_main(repo_root: Path, branch_name: str) -> Tuple[boo
     co_proc = run_git(repo_root, ["checkout", main_branch])
     if co_proc.returncode != 0:
         return False, f"Could not checkout {main_branch}: {co_proc.stderr.strip()}"
+
+    if has_origin_remote(repo_root) and remote_branch_exists(repo_root, main_branch):
+        run_git(repo_root, ["pull", "--ff-only", "origin", main_branch], timeout=30)
 
     merge_proc = run_git(
         repo_root,

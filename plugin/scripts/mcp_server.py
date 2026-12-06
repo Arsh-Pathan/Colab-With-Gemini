@@ -40,6 +40,7 @@ from mesh_core import (  # noqa: E402
     LOCAL_AUTOPILOT_ENABLED,
     LOCAL_AUTOPILOT_STATUS,
     build_invite_prompt,
+    ensure_agent_branch,
     ensure_mesh_dirs,
     find_repo_root,
     get_agent_id,
@@ -48,6 +49,10 @@ from mesh_core import (  # noqa: E402
     get_origin_url,
     git_commit_and_push_paths,
     git_pull_rebase,
+    has_origin_remote,
+    init_colab_mesh,
+    is_git_repo,
+    is_mesh_initialized,
     load_mesh_state,
     merge_agent_branch_into_main,
     utc_now_iso,
@@ -117,6 +122,7 @@ class ColabStudioServer:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.last_workspace: Optional[Path] = None
         self._cached_models: Optional[List[Dict[str, str]]] = None
+        self._daemon_procs: Dict[str, subprocess.Popen[bytes]] = {}
 
     def _get_available_models(self) -> List[Dict[str, str]]:
         if self._cached_models is not None:
@@ -579,7 +585,9 @@ class ColabStudioServer:
         return {
             "workspace_root": str(state.repo_root),
             "workspace_name": state.repo_root.name,
-            "is_git_repo": (state.repo_root / ".git").exists(),
+            "is_git_repo": is_git_repo(state.repo_root),
+            "mesh_initialized": is_mesh_initialized(state.repo_root),
+            "has_origin": has_origin_remote(state.repo_root),
             "recent_workspaces": recent_ws[:8],
             "origin_url": get_origin_url(repo_root),
             "invite_prompt": build_invite_prompt(state),
@@ -725,7 +733,10 @@ class ColabStudioServer:
             {
                 "name": "colab_get_snapshot",
                 "title": "Refresh Studio Snapshot",
-                "description": "Fetch live Colab With Gemini workspace snapshot (and optionally toggle Autopilot Mode).",
+                "description": (
+                    "Fetch live Colab With Gemini workspace snapshot and optionally perform 1-click "
+                    "mesh actions (init_mesh, switch_agent_branch, claim_task, release_task, complete_task, toggle_autopilot)."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -733,10 +744,20 @@ class ColabStudioServer:
                         "tab": {"type": "string"},
                         "action": {
                             "type": "string",
-                            "enum": ["snapshot", "toggle_autopilot"],
+                            "enum": [
+                                "snapshot",
+                                "init_mesh",
+                                "switch_agent_branch",
+                                "claim_task",
+                                "release_task",
+                                "complete_task",
+                                "toggle_autopilot",
+                            ],
                             "description": "Optional Studio action to perform before returning the snapshot.",
                         },
                         "enabled": {"type": "boolean"},
+                        "task_id": {"type": "string"},
+                        "summary": {"type": "string"},
                     },
                 },
                 "_meta": both_meta,
@@ -844,9 +865,125 @@ class ColabStudioServer:
             },
         ]
 
+    def _set_autopilot_enabled(self, repo_root: Path, git_user: str, enable: bool) -> str:
+        dirs = ensure_mesh_dirs(repo_root)
+        flag_path = dirs["base"] / LOCAL_AUTOPILOT_ENABLED
+        status_path = dirs["base"] / LOCAL_AUTOPILOT_STATUS
+        if enable:
+            flag_path.write_text(
+                json.dumps({"enabled": True, "updated_at": utc_now_iso()}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self._maybe_spawn_daemon(repo_root)
+            return "Autopilot Mode enabled."
+        if flag_path.exists():
+            flag_path.unlink()
+        ws_key = str(repo_root.resolve())
+        proc = self._daemon_procs.pop(ws_key, None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        if status_path.exists():
+            try:
+                cur = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(cur, dict):
+                    cur["state"] = "Stopped"
+                    cur["updated_at"] = utc_now_iso()
+                    status_path.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        return "Autopilot Mode disabled."
+
+    def _handle_snapshot_action(
+        self,
+        repo_root: Path,
+        git_user: str,
+        args: Dict[str, Any],
+    ) -> tuple[bool, Optional[str]]:
+        action = str(args.get("action") or "snapshot").strip().lower()
+        if action in ("", "snapshot"):
+            return True, None
+        if action == "toggle_autopilot":
+            return True, self._set_autopilot_enabled(repo_root, git_user, bool(args.get("enabled")))
+        if action == "init_mesh":
+            return init_colab_mesh(repo_root)
+        if action == "switch_agent_branch":
+            return ensure_agent_branch(repo_root, git_user)
+
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            return False, f"Missing task_id for action '{action}'."
+
+        dirs = ensure_mesh_dirs(repo_root)
+        state_now = load_mesh_state(repo_root)
+
+        if action == "claim_task":
+            claim_path = write_immutable_record(
+                dirs["claims"],
+                git_user,
+                {
+                    "type": "TASK_CLAIMED",
+                    "target_id": task_id,
+                    "task_id": task_id,
+                    "branch": state_now.current_branch,
+                    "lease_ttl_sec": DEFAULT_CLAIM_TTL_SEC,
+                },
+            )
+            ok, sync_msg = git_commit_and_push_paths(
+                repo_root,
+                [claim_path],
+                commit_message=f"mesh(claim): {state_now.agent_id} claimed {task_id}",
+            )
+            return ok, f"Claimed {task_id} ({sync_msg})"
+
+        if action == "release_task":
+            ev_path = write_immutable_record(
+                dirs["events"],
+                git_user,
+                {
+                    "type": "CLAIM_RELEASED",
+                    "to": "all",
+                    "task_id": task_id,
+                    "branch": state_now.current_branch,
+                    "summary": f"Released claim on {task_id}",
+                    "message": f"@{state_now.agent_id} released claim on {task_id}.",
+                },
+            )
+            ok, sync_msg = git_commit_and_push_paths(
+                repo_root,
+                [ev_path],
+                commit_message=f"mesh(release): {state_now.agent_id} released {task_id}",
+            )
+            return ok, f"Released {task_id} ({sync_msg})"
+
+        if action == "complete_task":
+            summary = str(args.get("summary") or f"Completed {task_id}").strip()
+            ev_path = write_immutable_record(
+                dirs["events"],
+                git_user,
+                {
+                    "type": "TASK_COMPLETED",
+                    "to": "all",
+                    "task_id": task_id,
+                    "branch": state_now.current_branch,
+                    "summary": summary[:240],
+                    "message": summary,
+                },
+            )
+            ok, sync_msg = git_commit_and_push_paths(
+                repo_root,
+                [ev_path],
+                commit_message=f"mesh(complete): {state_now.agent_id} completed {task_id}",
+            )
+            return ok, f"Marked {task_id} done ({sync_msg})"
+
+        return False, f"Unknown snapshot action: {action}"
+
     def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         repo_root = self.resolve_workspace(args.get("workspace"))
-        dirs = ensure_mesh_dirs(repo_root)
         git_user = get_git_user(repo_root)
         tab = str(args.get("tab") or "agents")
 
@@ -906,6 +1043,7 @@ class ColabStudioServer:
 
             mesh_note = None
             if broadcast_target:
+                dirs = ensure_mesh_dirs(repo_root)
                 ev_path = write_immutable_record(
                     dirs["events"],
                     git_user,
@@ -978,21 +1116,10 @@ class ColabStudioServer:
 
         if name in ("open_colab_studio", "colab_board_card", "colab_get_snapshot"):
             inline_mode = name == "colab_board_card"
+            action_ok = True
             toast_msg: Optional[str] = None
-            if name == "colab_get_snapshot" and str(args.get("action") or "") == "toggle_autopilot":
-                enable = bool(args.get("enabled"))
-                flag_path = dirs["base"] / LOCAL_AUTOPILOT_ENABLED
-                if enable:
-                    flag_path.write_text(
-                        json.dumps({"enabled": True, "updated_at": utc_now_iso()}, indent=2) + "\n",
-                        encoding="utf-8",
-                    )
-                    self._maybe_spawn_daemon(repo_root)
-                    toast_msg = "Autopilot Mode enabled."
-                else:
-                    if flag_path.exists():
-                        flag_path.unlink()
-                    toast_msg = "Autopilot Mode disabled."
+            if name == "colab_get_snapshot":
+                action_ok, toast_msg = self._handle_snapshot_action(repo_root, git_user, args)
             snap = self.build_snapshot(repo_root, active_tab=tab, inline_mode=inline_mode, toast=toast_msg)
             summary_txt = toast_msg or (
                 f"ColabWithGemini Studio opened for {snap['workspace_name']} "
@@ -1004,6 +1131,7 @@ class ColabStudioServer:
             return {
                 "content": [{"type": "text", "text": summary_txt}],
                 "structuredContent": snap,
+                "isError": not action_ok,
             }
 
         if name == "colab_sync_remote":
@@ -1016,6 +1144,7 @@ class ColabStudioServer:
             }
 
         if name == "colab_submit_request":
+            dirs = ensure_mesh_dirs(repo_root)
             title = str(args.get("title") or "").strip()
             description = str(args.get("description") or title).strip()
             target_agent = str(args.get("target_agent") or "all").strip().lstrip("@") or "all"
@@ -1049,6 +1178,7 @@ class ColabStudioServer:
             }
 
         if name == "colab_post_event":
+            dirs = ensure_mesh_dirs(repo_root)
             ev_type = str(args.get("event_type") or "STATUS_UPDATE").upper()
             if ev_type not in EVENT_TYPES:
                 ev_type = "STATUS_UPDATE"
@@ -1083,19 +1213,7 @@ class ColabStudioServer:
             }
 
         if name == "colab_toggle_autopilot":
-            enable = bool(args.get("enabled"))
-            flag_path = dirs["base"] / LOCAL_AUTOPILOT_ENABLED
-            if enable:
-                flag_path.write_text(
-                    json.dumps({"enabled": True, "updated_at": utc_now_iso()}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                self._maybe_spawn_daemon(repo_root)
-                toast = "Autopilot Mode enabled."
-            else:
-                if flag_path.exists():
-                    flag_path.unlink()
-                toast = "Autopilot Mode disabled."
+            toast = self._set_autopilot_enabled(repo_root, git_user, bool(args.get("enabled")))
             snap = self.build_snapshot(repo_root, toast=toast)
             return {
                 "content": [{"type": "text", "text": toast}],
@@ -1169,7 +1287,12 @@ class ColabStudioServer:
         else:
             kwargs["start_new_session"] = True
         try:
-            subprocess.Popen([sys.executable, str(daemon_script), "--workspace", str(repo_root)], **kwargs)
+            ws_key = str(repo_root.resolve())
+            existing = self._daemon_procs.get(ws_key)
+            if existing is not None and existing.poll() is None:
+                return
+            proc = subprocess.Popen([sys.executable, str(daemon_script), "--workspace", str(repo_root)], **kwargs)
+            self._daemon_procs[ws_key] = proc
         except Exception:
             pass
 
