@@ -55,6 +55,7 @@ from mesh_core import (  # noqa: E402
     is_mesh_initialized,
     load_mesh_state,
     merge_agent_branch_into_main,
+    run_doctor,
     utc_now_iso,
     write_immutable_record,
 )
@@ -863,6 +864,18 @@ class ColabStudioServer:
                 },
                 "_meta": both_meta,
             },
+            {
+                "name": "colab_doctor",
+                "title": "Run Colab With Gemini Diagnostics",
+                "description": "Verify git user.name/user.email, agent/* branch isolation, Python runtime, opt-in mesh state, and installed plugin sync.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                    },
+                },
+                "_meta": both_meta,
+            },
         ]
 
     def _set_autopilot_enabled(self, repo_root: Path, git_user: str, enable: bool) -> str:
@@ -1241,6 +1254,17 @@ class ColabStudioServer:
             return {
                 "content": [{"type": "text", "text": invite_text}],
                 "structuredContent": snap,
+            }
+
+        if name == "colab_doctor":
+            report = run_doctor(repo_root)
+            lines = [f"ColabWithGemini Doctor ({report['status']}) for {report['repo_root']}:"]
+            for chk in report["checks"]:
+                tag = "OK" if chk["ok"] else "WARN"
+                lines.append(f"- [{tag}] {chk['name']}: {chk['detail']}")
+            return {
+                "content": [{"type": "text", "text": "\n".join(lines)}],
+                "structuredContent": report,
             }
 
         return {

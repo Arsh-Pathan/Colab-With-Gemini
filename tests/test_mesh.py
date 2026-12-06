@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "autopilot"))
 
 import mesh_core  # noqa: E402
 import mesh_sync  # noqa: E402
+import install_plugin  # noqa: E402
 from mcp_server import ColabStudioServer  # noqa: E402
 from autopilot_daemon import AutopilotDaemon  # noqa: E402
 
@@ -629,7 +630,102 @@ class MeshSystemTests(unittest.TestCase):
             self.assertTrue(checks_map["is_git_repo"])
             self.assertTrue(checks_map["mesh_initialized"])
             self.assertTrue(checks_map["mesh_gitignore"])
-            self.assertTrue(checks_map["on_agent_branch"])
+            self.assertTrue(checks_map["agent_branch"])
+
+    def test_doctor_and_missing_email_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "carol"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", ""], check=True, capture_output=True)
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+
+            ev_path = mesh_core.write_immutable_record(
+                dirs["events"],
+                "carol",
+                {"type": "STATUS_UPDATE", "summary": "Testing missing email preflight"},
+            )
+            ok, msg = mesh_core.git_commit_and_push_paths(repo, [ev_path], "test commit")
+            self.assertFalse(ok)
+            self.assertIn("user.email", msg)
+
+            report_bad = mesh_core.run_doctor(repo)
+            self.assertEqual(report_bad["status"], "needs_attention")
+            bad_names = {c["name"] for c in report_bad["checks"] if not c["ok"]}
+            self.assertIn("git_user_email", bad_names)
+            self.assertIn("agent_branch", bad_names)
+
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "carol@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-B", "agent/carol"], check=True, capture_output=True)
+            report_ok = mesh_core.run_doctor(repo)
+            ok_map = {c["name"]: c["ok"] for c in report_ok["checks"]}
+            self.assertTrue(ok_map["git_user_name"])
+            self.assertTrue(ok_map["git_user_email"])
+            self.assertTrue(ok_map["agent_branch"])
+
+    def test_push_403_fast_fails_without_retry_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+            (repo / "README.md").write_text("# 403 Test\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            ev_path = mesh_core.write_immutable_record(
+                dirs["events"],
+                "alice",
+                {"type": "AGENT_QUESTION", "to": "bob-agent", "summary": "Permission test"},
+            )
+
+            push_attempts = 0
+            real_run_git = mesh_core.run_git
+
+            def fake_run_git(r: Path, args: list[str], **kwargs):
+                nonlocal push_attempts
+                if args and args[0] == "push":
+                    push_attempts += 1
+                    return subprocess.CompletedProcess(args=["git", *args], returncode=128, stdout="", stderr="remote: Permission to repo denied (HTTP 403)")
+                return real_run_git(r, args, **kwargs)
+
+            with (
+                patch.object(mesh_core, "has_origin_remote", return_value=True),
+                patch.object(mesh_core, "run_git", side_effect=fake_run_git),
+                patch.object(mesh_core, "git_pull_rebase") as mocked_pull,
+            ):
+                ok, msg = mesh_core.git_commit_and_push_paths(repo, [ev_path], "test 403")
+                self.assertFalse(ok)
+                self.assertEqual(push_attempts, 1)
+                mocked_pull.assert_not_called()
+                self.assertIn("denied", msg.lower())
+
+    def test_install_plugin_patches_python_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "installed" / "colabwithgemini"
+            install_plugin.install_plugin(target, python_exe="C:\\Python312\\python.exe", enable_via_agy=False)
+
+            hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
+            inject_cmd = hooks["antigravity-mesh-sync"]["SessionStart"][0]["command"]
+            self.assertTrue(inject_cmd.startswith('"C:\\Python312\\python.exe" '))
+
+            mcp_cfg = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mcp_cfg["mcpServers"]["colabwithgemini-studio"]["command"], "C:\\Python312\\python.exe")
+
+    def test_mcp_server_colab_doctor_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            subprocess.run(["git", "-C", str(repo), "checkout", "-B", "agent/alice"], check=True, capture_output=True)
+            server = ColabStudioServer(data_dir=Path(tmp) / "data")
+            tool_map = {t["name"]: t for t in server.list_tools()}
+            self.assertIn("colab_doctor", tool_map)
+            self.assertEqual(tool_map["colab_doctor"]["_meta"]["ui"]["visibility"], ["model", "app"])
+
+            res = server.call_tool("colab_doctor", {"workspace": str(repo)})
+            self.assertIn("ColabWithGemini Doctor", res["content"][0]["text"])
+            self.assertIn("checks", res["structuredContent"])
+            self.assertFalse((repo / ".antigravity-mesh").exists())
 
 
 if __name__ == "__main__":

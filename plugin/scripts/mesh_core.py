@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -478,6 +479,13 @@ def git_commit_and_push_paths(
     if not rel_paths:
         return True, "No mesh files to commit."
 
+    email_proc = run_git(repo_root, ["config", "user.email"])
+    if email_proc.returncode != 0 or not email_proc.stdout.strip():
+        return (
+            False,
+            'Git user.email is not configured. Run: git config user.email "you@example.com"',
+        )
+
     ok, commit_msg = _commit_isolated_paths(repo_root, rel_paths, commit_message)
     if not ok:
         return False, commit_msg
@@ -493,6 +501,13 @@ def git_commit_and_push_paths(
             return True, f"Pushed {', '.join(rel_paths)} to origin/{branch}."
 
         last_err = push_proc.stderr.strip() or push_proc.stdout.strip()
+        lower_err = last_err.lower()
+        if any(tok in lower_err for tok in ("403", "permission to", "denied to", "authentication failed", "permission denied")):
+            return (
+                False,
+                f"Committed locally, but push to origin/{branch} was denied ({last_err}). "
+                "Verify repository collaborator access or push to a fork.",
+            )
         pull_ok, pull_msg = git_pull_rebase(repo_root, branch)
         if not pull_ok:
             return False, f"Push failed ({last_err}) and rebase failed ({pull_msg})."
@@ -1103,3 +1118,175 @@ def merge_agent_branch_into_main(repo_root: Path, branch_name: str) -> Tuple[boo
         return False, f"Merge failed: {merge_proc.stderr.strip() or merge_proc.stdout.strip()}"
 
     return True, f"Merged {merge_target} into {main_branch} cleanly."
+
+
+def _check_python_command(cmd: str) -> Tuple[bool, str]:
+    """Verify whether a python command executes cleanly (detects Windows Store stubs)."""
+    try:
+        proc = subprocess.run(
+            [cmd, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        out = (proc.stdout or proc.stderr).strip()
+        if proc.returncode == 0 and out.lower().startswith("python "):
+            return True, out
+        return False, out or f"exit {proc.returncode}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_doctor(repo_root: Path) -> Dict[str, Any]:
+    """
+    Run read-only environment and repository health diagnostics for Colab With Gemini.
+    Never creates `.antigravity-mesh/` or modifies working tree state.
+    """
+    checks: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    recommendations: List[str] = []
+
+    git_ok = is_git_repo(repo_root)
+    checks.append({"name": "is_git_repo", "ok": git_ok, "detail": str(repo_root)})
+    if not git_ok:
+        msg = "Not a Git repository yet. Run `git init -b main` to enable Git collaboration."
+        warnings.append(msg)
+        recommendations.append(msg)
+
+    git_name = ""
+    git_email = ""
+    if git_ok:
+        name_proc = run_git(repo_root, ["config", "user.name"])
+        git_name = name_proc.stdout.strip() if name_proc.returncode == 0 else ""
+        email_proc = run_git(repo_root, ["config", "user.email"])
+        git_email = email_proc.stdout.strip() if email_proc.returncode == 0 else ""
+
+    git_user = get_git_user(repo_root) if git_ok else "teammate"
+    expected_branch = get_agent_branch(git_user)
+    cur_branch = get_current_branch(repo_root) if git_ok else ""
+    main_branch = get_main_branch(repo_root) if git_ok else "main"
+
+    if git_name:
+        checks.append({"name": "git_user_name", "ok": True, "detail": f"Configured as '{git_name}'"})
+    else:
+        msg = 'git config user.name is unset. Run: git config user.name "<your-handle>"'
+        checks.append({"name": "git_user_name", "ok": False, "detail": msg})
+        warnings.append(msg)
+        recommendations.append(msg)
+
+    if git_email:
+        checks.append({"name": "git_user_email", "ok": True, "detail": f"Configured as '{git_email}'"})
+    else:
+        msg = 'git config user.email is unset; commits will fail. Run: git config user.email "you@example.com"'
+        checks.append({"name": "git_user_email", "ok": False, "detail": msg})
+        warnings.append(msg)
+        recommendations.append(msg)
+
+    on_agent_branch = bool(cur_branch and cur_branch != main_branch and cur_branch.startswith("agent/"))
+    if on_agent_branch:
+        checks.append({"name": "agent_branch", "ok": True, "detail": f"On isolated branch '{cur_branch}'"})
+    else:
+        msg = f"Currently on '{cur_branch or 'none'}' instead of '{expected_branch}'. Run: git checkout -B {expected_branch}"
+        checks.append({"name": "agent_branch", "ok": False, "detail": msg})
+        warnings.append(msg)
+        recommendations.append(msg)
+
+    origin_ok = git_ok and has_origin_remote(repo_root)
+    checks.append(
+        {
+            "name": "origin_remote",
+            "ok": origin_ok,
+            "detail": "Remote 'origin' configured" if origin_ok else "No 'origin' remote configured (local-only).",
+        }
+    )
+
+    mesh_ok = is_mesh_initialized(repo_root)
+    gitignore_ok = (repo_root / MESH_DIR_NAME / ".gitignore").is_file()
+    checks.append(
+        {
+            "name": "mesh_initialized",
+            "ok": mesh_ok,
+            "detail": ".antigravity-mesh/ present" if mesh_ok else "Not initialized yet.",
+        }
+    )
+    if git_ok and not mesh_ok:
+        rec = "Click `Enable Colab` in Colab Studio or run `python3 mesh_sync.py --mode init`."
+        warnings.append(rec)
+        recommendations.append(rec)
+
+    checks.append(
+        {
+            "name": "mesh_gitignore",
+            "ok": gitignore_ok,
+            "detail": ".antigravity-mesh/.gitignore present" if gitignore_ok else "missing",
+        }
+    )
+    if git_ok and mesh_ok and not gitignore_ok:
+        recommendations.append("Run `python3 mesh_sync.py --mode init` to create `.antigravity-mesh/.gitignore`.")
+
+    py3_ok, py3_out = _check_python_command("python3")
+    if py3_ok:
+        checks.append({"name": "python_cmd", "ok": True, "detail": f"python3 -> {py3_out}"})
+    else:
+        py_ok, py_out = _check_python_command("python")
+        if py_ok:
+            msg = f"python3 unavailable ({py3_out}), python -> {py_out}. Run `python plugin/scripts/install_plugin.py`."
+        else:
+            msg = f"Neither python3 ({py3_out}) nor python ({py_out}) works."
+        checks.append({"name": "python_cmd", "ok": False, "detail": msg})
+        recommendations.append(msg)
+
+    agy_path = shutil.which("agy")
+    checks.append({"name": "agy_cli_available", "ok": bool(agy_path), "detail": agy_path or "agy not on PATH"})
+
+    installed_dir = Path.home() / ".gemini" / "config" / "plugins" / "colabwithgemini"
+    repo_manifest = repo_root / "plugin" / "plugin.json"
+    if installed_dir.exists() and (installed_dir / "plugin.json").exists():
+        try:
+            inst_ver = json.loads((installed_dir / "plugin.json").read_text(encoding="utf-8")).get("version", "")
+            repo_ver = (
+                json.loads(repo_manifest.read_text(encoding="utf-8")).get("version", "")
+                if repo_manifest.exists()
+                else inst_ver
+            )
+            if inst_ver == repo_ver:
+                checks.append({"name": "installed_plugin", "ok": True, "detail": f"Installed v{inst_ver} at {installed_dir}"})
+            else:
+                msg = f"Installed plugin v{inst_ver} differs from repo v{repo_ver}; run `python plugin/scripts/install_plugin.py`."
+                checks.append({"name": "installed_plugin", "ok": False, "detail": msg})
+                recommendations.append(msg)
+        except Exception as exc:
+            checks.append({"name": "installed_plugin", "ok": False, "detail": f"Could not read plugin.json: {exc}"})
+    else:
+        checks.append({"name": "installed_plugin", "ok": True, "detail": "Using workspace or custom plugin path."})
+
+    branches = list_agent_branches(repo_root) if git_ok else []
+    conflicted = [b["branch"] for b in branches if not b.get("clean_merge", True)]
+    checks.append(
+        {
+            "name": "clean_branches",
+            "ok": len(conflicted) == 0,
+            "detail": "all clean" if not conflicted else f"conflicts: {', '.join(conflicted)}",
+        }
+    )
+    if conflicted:
+        msg = f"Resolve merge conflicts on branch(es): {', '.join(conflicted)}."
+        warnings.append(msg)
+        recommendations.append(msg)
+
+    healthy = git_ok and bool(git_name) and bool(git_email) and mesh_ok and gitignore_ok and len(conflicted) == 0
+    status = "healthy" if healthy and not warnings else "needs_attention"
+    return {
+        "healthy": healthy,
+        "status": status,
+        "workspace": str(repo_root),
+        "repo_root": str(repo_root),
+        "git_user": git_user,
+        "agent_id": get_agent_id(git_user),
+        "current_branch": cur_branch,
+        "checks": checks,
+        "warnings": warnings,
+        "recommendations": recommendations,
+    }

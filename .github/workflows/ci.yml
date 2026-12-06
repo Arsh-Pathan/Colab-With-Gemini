@@ -24,6 +24,7 @@ jobs:
             plugin/scripts/mesh_core.py \
             plugin/scripts/mesh_sync.py \
             plugin/scripts/mcp_server.py \
+            plugin/scripts/install_plugin.py \
             plugin/scripts/autopilot_daemon.py \
             autopilot/autopilot_daemon.py
       - name: Verify autopilot_daemon.py parity

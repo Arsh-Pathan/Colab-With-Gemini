@@ -116,7 +116,13 @@ cd Colab-With-Gemini
 chmod +x install.sh && ./install.sh
 ```
 
-*(Alternatively, copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so teammates receive it automatically on `git clone`.)*
+### Cross-Platform Python Installer & Doctor Check
+`install.ps1` and `install.sh` automatically invoke [`plugin/scripts/install_plugin.py`](plugin/scripts/install_plugin.py), or you can run it directly on any OS:
+```bash
+python plugin/scripts/install_plugin.py
+python plugin/scripts/mesh_sync.py --mode doctor
+```
+*(Or copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so teammates receive it automatically on `git clone`.)*
 
 ### Daily Team Workflow
 1. Open any Git project in Antigravity and ask **"Open Colab Studio"** (or click **Colab Studio** in the right side pane / **Colab With Gemini** in the left sidebar).
