@@ -47,6 +47,7 @@ from mesh_core import (  # noqa: E402
     git_commit_and_push_paths,
     git_pull_rebase,
     load_mesh_state,
+    run_doctor,
     sort_requests_for_agent,
     utc_now_iso,
     write_immutable_record,
@@ -390,6 +391,10 @@ def parse_structured_events(
 
     if text or tools_used:
         snippet = (text.splitlines()[0] if text else f"Ran tools: {', '.join(tools_used)}")[:240]
+        normalized = re.sub(r"[.!?\s]+$", "", snippet.strip().lower())
+        trivial_acks = {"ok", "okay", "done", "yes", "no", "thanks", "thank you", "sure", "got it", "noted", "k"}
+        if normalized in trivial_acks or (len(normalized) < 12 and not tools_used):
+            return parsed
         parsed.append(
             {
                 "type": "STATUS_UPDATE",
@@ -401,6 +406,7 @@ def parse_structured_events(
                 "summary": snippet,
                 "message": text[:1500] if text else snippet,
                 "tools_used": tools_used,
+                "_auto_status": True,
             }
         )
 
@@ -442,6 +448,10 @@ def mode_inject(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run
 
     state = load_mesh_state(repo_root)
     context_md = build_context_markdown(state, sync_note)
+    doctor_report = run_doctor(repo_root)
+    email_check = next((c for c in doctor_report["checks"] if c["name"] == "git_user_email"), None)
+    if email_check and not email_check["ok"]:
+        context_md = f"> **Setup Warning:** {email_check['detail']}\n\n" + context_md
     banner_md = build_user_banner_markdown(state)
 
     output = {
@@ -480,6 +490,7 @@ def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: 
     conv_state = emit_state.get(conversation_id, {})
     last_step = int(conv_state.get("last_step_index", -1)) if isinstance(conv_state, dict) else -1
     last_hash = str(conv_state.get("last_hash", "")) if isinstance(conv_state, dict) else ""
+    last_status_summary = str(conv_state.get("last_status_summary", "")) if isinstance(conv_state, dict) else ""
 
     events_to_write: List[Dict[str, Any]] = []
     max_step = last_step
@@ -513,28 +524,40 @@ def mode_emit(stdin_payload: Dict[str, Any], workspace: Optional[str], dry_run: 
                 tools_used=[],
             )
 
+    filtered_events: List[Dict[str, Any]] = []
+    new_status_summary = last_status_summary
+    for ev in events_to_write:
+        is_auto = bool(ev.pop("_auto_status", False))
+        if is_auto and ev.get("summary") == last_status_summary:
+            continue
+        if is_auto and ev.get("summary"):
+            new_status_summary = str(ev["summary"])
+        filtered_events.append(ev)
+
     written_paths: List[Path] = []
-    if events_to_write:
-        for ev in events_to_write:
+    if filtered_events:
+        for ev in filtered_events:
             path = write_immutable_record(dirs["events"], git_user, ev)
             written_paths.append(path)
 
+    if turn_hash and turn_hash != last_hash:
         emit_state[conversation_id] = {
             "last_step_index": max_step,
             "last_hash": turn_hash,
+            "last_status_summary": new_status_summary,
             "updated_at": utc_now_iso(),
         }
         _save_emit_state(repo_root, emit_state)
 
-        if not dry_run:
-            summary_label = events_to_write[0].get("type", "EVENT")
-            ok, msg = git_commit_and_push_paths(
-                repo_root,
-                written_paths,
-                commit_message=f"mesh({summary_label.lower()}): {agent_id} emitted {len(written_paths)} event(s)",
-            )
-            if not ok:
-                print(f"[colabwithgemini] emit push warning: {msg}", file=sys.stderr)
+    if written_paths and not dry_run:
+        summary_label = filtered_events[0].get("type", "EVENT")
+        ok, msg = git_commit_and_push_paths(
+            repo_root,
+            written_paths,
+            commit_message=f"mesh({summary_label.lower()}): {agent_id} emitted {len(written_paths)} event(s)",
+        )
+        if not ok:
+            print(f"[colabwithgemini] emit push warning: {msg}", file=sys.stderr)
 
     sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
     sys.stdout.flush()
@@ -610,13 +633,20 @@ def mode_status(workspace: Optional[str]) -> int:
     return 0
 
 
+def mode_doctor(workspace: Optional[str]) -> int:
+    repo_root = find_repo_root(Path(workspace) if workspace else Path.cwd())
+    report = run_doctor(repo_root)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    return 0 if report["status"] == "healthy" else 1
+
+
 def main() -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="ColabWithGemini synchronization CLI & hook handler")
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["inject", "emit", "request", "status"],
+        choices=["inject", "emit", "request", "status", "doctor"],
         help="Execution mode",
     )
     parser.add_argument("--workspace", help="Override workspace / git repository root path")
@@ -651,6 +681,8 @@ def main() -> int:
             )
         if args.mode == "status":
             return mode_status(args.workspace)
+        if args.mode == "doctor":
+            return mode_doctor(args.workspace)
         return 1
     except Exception as exc:
         print(f"[colabwithgemini] fail-open error in mode={args.mode}: {exc}", file=sys.stderr)

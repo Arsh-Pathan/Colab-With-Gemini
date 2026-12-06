@@ -443,6 +443,13 @@ def git_commit_and_push_paths(
     if not rel_paths:
         return True, "No mesh files to commit."
 
+    email_proc = run_git(repo_root, ["config", "user.email"])
+    if email_proc.returncode != 0 or not email_proc.stdout.strip():
+        return (
+            False,
+            "Git user.email is not configured. Run: git config user.email \"you@example.com\"",
+        )
+
     ok, commit_msg = _commit_isolated_paths(repo_root, rel_paths, commit_message)
     if not ok:
         return False, commit_msg
@@ -458,6 +465,13 @@ def git_commit_and_push_paths(
             return True, f"Pushed {', '.join(rel_paths)} to origin/{branch}."
 
         last_err = push_proc.stderr.strip() or push_proc.stdout.strip()
+        lower_err = last_err.lower()
+        if any(tok in lower_err for tok in ("403", "permission to", "denied to", "authentication failed")):
+            return (
+                False,
+                f"Committed locally, but push to origin/{branch} was denied ({last_err}). "
+                "Ask the repo owner for collaborator access or push to a fork.",
+            )
         pull_ok, pull_msg = git_pull_rebase(repo_root, branch)
         if not pull_ok:
             return False, f"Push failed ({last_err}) and rebase failed ({pull_msg})."
@@ -931,3 +945,125 @@ def merge_agent_branch_into_main(repo_root: Path, branch_name: str) -> Tuple[boo
         return False, f"Merge failed: {merge_proc.stderr.strip() or merge_proc.stdout.strip()}"
 
     return True, f"Merged {merge_target} into {main_branch} cleanly."
+
+
+def _check_python_command(cmd: str) -> Tuple[bool, str]:
+    """Verify whether a python command string (e.g. 'python3' or 'python') executes cleanly."""
+    try:
+        proc = subprocess.run(
+            [cmd, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        out = (proc.stdout or proc.stderr).strip()
+        if proc.returncode == 0 and out.lower().startswith("python "):
+            return True, out
+        return False, out or f"exit {proc.returncode}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_doctor(repo_root: Path) -> Dict[str, Any]:
+    """
+    Run environment and repository health checks for ColabWithGemini.
+    Returns structured checks + actionable warnings so setup issues surface early.
+    """
+    checks: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    # 1. Git user.name
+    name_proc = run_git(repo_root, ["config", "user.name"])
+    git_name = name_proc.stdout.strip() if name_proc.returncode == 0 else ""
+    if git_name:
+        checks.append({"name": "git_user_name", "ok": True, "detail": f"Configured as '{git_name}'"})
+    else:
+        msg = "git config user.name is unset (falling back to OS user). Run: git config user.name \"<your-handle>\""
+        checks.append({"name": "git_user_name", "ok": False, "detail": msg})
+        warnings.append(msg)
+
+    # 2. Git user.email
+    email_proc = run_git(repo_root, ["config", "user.email"])
+    git_email = email_proc.stdout.strip() if email_proc.returncode == 0 else ""
+    if git_email:
+        checks.append({"name": "git_user_email", "ok": True, "detail": f"Configured as '{git_email}'"})
+    else:
+        msg = "git config user.email is unset; commits will fail. Run: git config user.email \"you@example.com\""
+        checks.append({"name": "git_user_email", "ok": False, "detail": msg})
+        warnings.append(msg)
+
+    # 3. Isolated branch check
+    git_user = get_git_user(repo_root)
+    expected_branch = get_agent_branch(git_user)
+    cur_branch = get_current_branch(repo_root)
+    if cur_branch.startswith("agent/"):
+        checks.append({"name": "agent_branch", "ok": True, "detail": f"On isolated branch '{cur_branch}'"})
+    else:
+        msg = f"Currently on '{cur_branch}' instead of '{expected_branch}'. Run: git checkout -B {expected_branch}"
+        checks.append({"name": "agent_branch", "ok": False, "detail": msg})
+        warnings.append(msg)
+
+    # 4. Origin remote
+    if has_origin_remote(repo_root):
+        checks.append({"name": "origin_remote", "ok": True, "detail": "Remote 'origin' configured"})
+    else:
+        msg = "No 'origin' remote configured; mesh sync is local-only."
+        checks.append({"name": "origin_remote", "ok": False, "detail": msg})
+        warnings.append(msg)
+
+    # 5. Python command check (detect Windows Store python3 stub)
+    py3_ok, py3_out = _check_python_command("python3")
+    if py3_ok:
+        checks.append({"name": "python_cmd", "ok": True, "detail": f"python3 -> {py3_out}"})
+    else:
+        py_ok, py_out = _check_python_command("python")
+        if py_ok:
+            msg = (
+                f"python3 is unavailable ({py3_out}), while python -> {py_out}. "
+                "Run `python plugin/scripts/install_plugin.py` to bind the installed plugin to your working Python."
+            )
+        else:
+            msg = f"Neither python3 ({py3_out}) nor python ({py_out}) is working."
+        checks.append({"name": "python_cmd", "ok": False, "detail": msg})
+        warnings.append(msg)
+
+    # 6. Installed global plugin sync check
+    installed_dir = Path.home() / ".gemini" / "config" / "plugins" / "colabwithgemini"
+    repo_manifest = repo_root / "plugin" / "plugin.json"
+    if installed_dir.exists() and (installed_dir / "plugin.json").exists():
+        try:
+            inst_ver = json.loads((installed_dir / "plugin.json").read_text(encoding="utf-8")).get("version", "")
+            repo_ver = (
+                json.loads(repo_manifest.read_text(encoding="utf-8")).get("version", "")
+                if repo_manifest.exists()
+                else inst_ver
+            )
+            if inst_ver == repo_ver:
+                checks.append({"name": "installed_plugin", "ok": True, "detail": f"Installed v{inst_ver} at {installed_dir}"})
+            else:
+                msg = f"Installed plugin v{inst_ver} differs from repo v{repo_ver}; run `python plugin/scripts/install_plugin.py`."
+                checks.append({"name": "installed_plugin", "ok": False, "detail": msg})
+                warnings.append(msg)
+        except Exception as exc:
+            checks.append({"name": "installed_plugin", "ok": False, "detail": f"Could not read plugin.json: {exc}"})
+    else:
+        checks.append(
+            {
+                "name": "installed_plugin",
+                "ok": True,
+                "detail": "No global plugin copy detected (workspace .agents/plugins/ or install_plugin.py may be used).",
+            }
+        )
+
+    status = "healthy" if not warnings else "needs_attention"
+    return {
+        "status": status,
+        "repo_root": str(repo_root),
+        "git_user": git_user,
+        "agent_id": get_agent_id(git_user),
+        "current_branch": cur_branch,
+        "checks": checks,
+        "warnings": warnings,
+    }

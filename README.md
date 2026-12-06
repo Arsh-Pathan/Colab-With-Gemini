@@ -98,7 +98,13 @@
 
 ## 1. Install & Open in Google Antigravity
 
-### Validate & Install the Plugin
+### Validate & Install the Plugin (Recommended 1-Command Setup)
+```bash
+python plugin/scripts/install_plugin.py
+```
+This installs/updates `~/.gemini/config/plugins/colabwithgemini`, binds `hooks.json` and `mcp_config.json` to your working Python executable (avoiding Windows `python3` Store alias & `rename Access is denied` issues), enables the plugin, and runs preflight health checks (`--mode doctor`).
+
+Or install manually with `agy`:
 ```bash
 agy plugin validate ./plugin --strict
 agy plugin install ./plugin
@@ -107,12 +113,10 @@ agy plugin list
 ```
 *(Or copy `plugin/` into `<your-project>/.agents/plugins/colabwithgemini` so every teammate gets it automatically on `git clone`.)*
 
-> **Windows Note:** If `agy plugin install ./plugin` hits `Access is denied` during `rename ...\.install-...\plugin`, copy the plugin directory directly and enable it:
-> ```bat
-> xcopy /E /I /Y ".\plugin" "%USERPROFILE%\.gemini\config\plugins\colabwithgemini"
-> agy plugin enable colabwithgemini
-> agy plugin list
-> ```
+To run health checks anytime:
+```bash
+python plugin/scripts/mesh_sync.py --mode doctor
+```
 
 ### Launch the Custom Studio UI
 - **In Chat:** Ask *"Open ColabWithGemini Studio"* (calls `open_colab_studio`), or click **Colab Studio** from the Side Pane **`+`** menu / **ColabWithGemini** in the Left Sidebar.

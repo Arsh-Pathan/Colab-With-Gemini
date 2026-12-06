@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "autopilot"))
 
 import mesh_core  # noqa: E402
 import mesh_sync  # noqa: E402
+import install_plugin  # noqa: E402
 from mcp_server import ColabStudioServer  # noqa: E402
 from autopilot_daemon import AutopilotDaemon  # noqa: E402
 
@@ -436,6 +437,111 @@ class MeshSystemTests(unittest.TestCase):
             self.assertEqual(snap3["chat"]["messages"], [])
             self.assertEqual(snap3["chat"]["selected_model"], "gemini-4-neon-high")
             self.assertEqual(snap3["chat"]["execution_mode"], "turbo")
+
+    def test_doctor_and_missing_email_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "carol"], check=True, capture_output=True)
+            # Clear local/global email influence for this repo by setting empty user.email
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", ""], check=True, capture_output=True)
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+
+            ev_path = mesh_core.write_immutable_record(
+                dirs["events"],
+                "carol",
+                {"type": "STATUS_UPDATE", "summary": "Testing missing email preflight"},
+            )
+            ok, msg = mesh_core.git_commit_and_push_paths(repo, [ev_path], "test commit")
+            self.assertFalse(ok)
+            self.assertIn("user.email", msg)
+
+            report_bad = mesh_core.run_doctor(repo)
+            self.assertEqual(report_bad["status"], "needs_attention")
+            bad_names = {c["name"] for c in report_bad["checks"] if not c["ok"]}
+            self.assertIn("git_user_email", bad_names)
+            self.assertIn("agent_branch", bad_names)
+
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "carol@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-B", "agent/carol"], check=True, capture_output=True)
+            report_ok = mesh_core.run_doctor(repo)
+            ok_map = {c["name"]: c["ok"] for c in report_ok["checks"]}
+            self.assertTrue(ok_map["git_user_name"])
+            self.assertTrue(ok_map["git_user_email"])
+            self.assertTrue(ok_map["agent_branch"])
+
+    def test_status_update_dedup_and_trivial_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+
+            # Trivial acknowledgment should not emit an event
+            subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "emit", "--dry-run"],
+                input=json.dumps({"conversationId": "c1", "cwd": str(repo), "lastAssistantMessage": "OK."}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual([p for p in dirs["events"].iterdir() if p.suffix == ".json"], [])
+
+            # Meaningful auto status emits once, then identical summary is skipped on next turn
+            payload_meaningful = json.dumps(
+                {
+                    "conversationId": "c1",
+                    "cwd": str(repo),
+                    "lastAssistantMessage": "Refactored token validation middleware and verified tests.",
+                }
+            )
+            subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "emit", "--dry-run"],
+                input=payload_meaningful,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(len([p for p in dirs["events"].iterdir() if p.suffix == ".json"]), 1)
+
+            # Same summary in a different message format (extra trailing newline) should still be throttled
+            payload_dup = json.dumps(
+                {
+                    "conversationId": "c1",
+                    "cwd": str(repo),
+                    "lastAssistantMessage": "Refactored token validation middleware and verified tests.\nMore details.",
+                }
+            )
+            subprocess.run(
+                [sys.executable, str(ROOT / "plugin" / "scripts" / "mesh_sync.py"), "--mode", "emit", "--dry-run"],
+                input=payload_dup,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(len([p for p in dirs["events"].iterdir() if p.suffix == ".json"]), 1)
+
+    def test_install_plugin_patches_python_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "installed" / "colabwithgemini"
+            install_plugin.install_plugin(target, python_exe="C:\\Python312\\python.exe", enable_via_agy=False)
+
+            hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
+            inject_cmd = hooks["antigravity-mesh-sync"]["SessionStart"][0]["command"]
+            self.assertTrue(inject_cmd.startswith('"C:\\Python312\\python.exe" '))
+
+            mcp_cfg = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mcp_cfg["mcpServers"]["colabwithgemini-studio"]["command"], "C:\\Python312\\python.exe")
+
+    def test_mcp_server_colab_doctor_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            subprocess.run(["git", "-C", str(repo), "checkout", "-B", "agent/alice"], check=True, capture_output=True)
+            server = ColabStudioServer(data_dir=Path(tmp) / "data")
+            res = server.call_tool("colab_doctor", {"workspace": str(repo)})
+            self.assertIn("ColabWithGemini Doctor", res["content"][0]["text"])
+            self.assertIn("checks", res["structuredContent"])
 
 
 if __name__ == "__main__":
