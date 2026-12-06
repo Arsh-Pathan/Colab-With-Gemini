@@ -113,12 +113,29 @@ interface ChatState {
   messages: ChatMessage[];
 }
 
+interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+interface DoctorReport {
+  ok?: boolean;
+  status?: string;
+  repo_root?: string;
+  warnings: string[];
+  recommendations?: string[];
+  checks: DoctorCheck[];
+}
+
 interface StudioSnapshot {
   workspace_root: string;
   workspace_name: string;
   is_git_repo?: boolean;
   mesh_initialized?: boolean;
   has_origin?: boolean;
+  setup_warnings?: string[];
+  doctor?: DoctorReport | null;
   recent_workspaces?: string[];
   origin_url?: string;
   invite_prompt?: string;
@@ -194,6 +211,8 @@ let canSendMessage = false;
 let canUpdateContext = false;
 let forceSidePanePreview = false;
 let toastTimer: number | undefined;
+let lastErrorBanner: string | null = null;
+let doctorReport: DoctorReport | null = null;
 
 function isNormalChatSidePane(): boolean {
   return canSendMessage || forceSidePanePreview || Boolean(snapshot?.inline_mode);
@@ -465,6 +484,22 @@ function syncLocalChatPrefsFromSnapshot(sc: StudioSnapshot): void {
 
 async function invokeServerTool(name: string, args: Record<string, unknown> = {}): Promise<void> {
   if (!snapshot) return;
+  if (window.location.search.includes('demo=1') && name === 'colab_get_snapshot' && args.action === 'run_doctor') {
+    doctorReport = {
+      status: 'ok',
+      warnings: [],
+      checks: [
+        { name: 'is_git_repo', ok: true, detail: snapshot.workspace_root },
+        { name: 'git_user_name', ok: true, detail: `Configured as '${snapshot.git_user}'` },
+        { name: 'agent_branch', ok: true, detail: `On isolated branch '${snapshot.current_branch}'` },
+        { name: 'mesh_initialized', ok: true, detail: '.antigravity-mesh/ present' },
+      ],
+    };
+    lastErrorBanner = null;
+    showToast('All health checks passed.');
+    renderApp();
+    return;
+  }
   busyLabel = name;
   renderApp();
   try {
@@ -473,16 +508,30 @@ async function invokeServerTool(name: string, args: Record<string, unknown> = {}
       arguments: { workspace: snapshot.workspace_root, ...args },
     });
     busyLabel = null;
-    const sc = (res as { structuredContent?: StudioSnapshot })?.structuredContent;
+    const typedRes = res as {
+      isError?: boolean;
+      content?: Array<{ type?: string; text?: string }>;
+      structuredContent?: StudioSnapshot;
+    };
+    const sc = typedRes?.structuredContent;
+    const textMsg = typedRes?.content?.[0]?.text || '';
+    if (typedRes?.isError) {
+      lastErrorBanner = sc?.toast || textMsg || `Action '${name}' failed.`;
+    } else {
+      lastErrorBanner = null;
+    }
     if (sc) {
       snapshot = sc;
+      if (sc.doctor) doctorReport = sc.doctor;
       syncLocalChatPrefsFromSnapshot(sc);
       if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));
     }
     renderApp();
   } catch (err) {
     busyLabel = null;
-    showToast(`Action failed: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    lastErrorBanner = msg;
+    showToast(`Action failed: ${msg}`);
     renderApp();
   }
 }
@@ -575,9 +624,20 @@ async function sendChatTurn(rawText: string, explicitBroadcastTo?: string): Prom
     });
     sendingChat = false;
     pendingUserMessage = null;
-    const sc = (res as { structuredContent?: StudioSnapshot })?.structuredContent;
+    const typedRes = res as {
+      isError?: boolean;
+      content?: Array<{ type?: string; text?: string }>;
+      structuredContent?: StudioSnapshot;
+    };
+    const sc = typedRes?.structuredContent;
+    if (typedRes?.isError) {
+      lastErrorBanner = sc?.toast || typedRes?.content?.[0]?.text || 'Chat turn failed.';
+    } else {
+      lastErrorBanner = null;
+    }
     if (sc) {
       snapshot = sc;
+      if (sc.doctor) doctorReport = sc.doctor;
       syncLocalChatPrefsFromSnapshot(sc);
       if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));
     }
@@ -586,7 +646,9 @@ async function sendChatTurn(rawText: string, explicitBroadcastTo?: string): Prom
   } catch (err) {
     sendingChat = false;
     pendingUserMessage = null;
-    showToast(`Chat failed: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    lastErrorBanner = msg;
+    showToast(`Chat failed: ${msg}`);
     renderApp();
   }
 }
@@ -1175,6 +1237,53 @@ function renderRightBranchesTab(s: StudioSnapshot): string {
   `;
 }
 
+function renderPanelNotices(s: StudioSnapshot): string {
+  const parts: string[] = [];
+
+  if (lastErrorBanner) {
+    parts.push(`<div class="mesh-mini-item" style="border-color:rgba(242,139,130,0.45);background:rgba(242,139,130,0.06)">
+      <div class="mesh-mini-head">
+        <span style="color:var(--ag-error);font-weight:600">Action Error</span>
+        <button type="button" class="mini-pill-btn" id="dismissErrorBannerBtn" title="Dismiss error" style="height:20px;padding:0 5px">${ICONS.close}</button>
+      </div>
+      <div class="muted-xs" style="color:var(--ag-fg);white-space:pre-wrap;word-break:break-word;line-height:1.45">${esc(lastErrorBanner)}</div>
+    </div>`);
+  } else if (s.setup_warnings && s.setup_warnings.length > 0) {
+    parts.push(`<div class="mesh-mini-item" style="border-color:rgba(216,181,84,0.4)">
+      <div class="mesh-mini-head">
+        <span style="color:var(--ag-warning);font-weight:600">Setup Check (${s.setup_warnings.length})</span>
+        <button type="button" class="mini-pill-btn" data-snapshot-action="run_doctor">Run Doctor</button>
+      </div>
+      ${s.setup_warnings.map((w) => `<div class="muted-xs" style="white-space:pre-wrap;word-break:break-word">${esc(w)}</div>`).join('')}
+    </div>`);
+  }
+
+  if (doctorReport) {
+    const warnCount = (doctorReport.warnings || []).length;
+    const isOk = warnCount === 0 && doctorReport.status !== 'warn';
+    const checksHtml = (doctorReport.checks || [])
+      .map(
+        (chk) => `<div style="display:flex;align-items:flex-start;gap:6px;font-size:11px;line-height:1.35">
+          <span class="tiny-badge ${chk.ok ? 'ok' : 'warn'}" style="flex:none">${chk.ok ? 'OK' : 'WARN'}</span>
+          <span style="color:var(--ag-fg-2);word-break:break-word"><strong>${esc(chk.name)}</strong>: ${esc(chk.detail)}</span>
+        </div>`,
+      )
+      .join('');
+    parts.push(`<div class="mesh-mini-item" style="border-color:${isOk ? 'rgba(104,193,121,0.35)' : 'rgba(216,181,84,0.4)'}">
+      <div class="mesh-mini-head">
+        <span style="font-weight:600;color:var(--ag-fg)">Health Check</span>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span class="tiny-badge ${isOk ? 'ok' : 'warn'}">${isOk ? 'All Good' : `${warnCount} warn`}</span>
+          <button type="button" class="mini-pill-btn" id="dismissDoctorBtn" title="Close diagnostics" style="height:20px;padding:0 5px">${ICONS.close}</button>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;margin-top:2px">${checksHtml}</div>
+    </div>`);
+  }
+
+  return parts.join('');
+}
+
 function renderApp(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -1230,11 +1339,13 @@ function renderApp(): void {
             </div>
 
             <div class="panel-scroll">
+              ${renderPanelNotices(s)}
               ${rightBody}
             </div>
 
             <div class="panel-footer">
-              <button type="button" class="mini-pill-btn grow" id="panelInviteBtn">${ICONS.invite}<span>Invite Teammate</span></button>
+              <button type="button" class="mini-pill-btn grow" id="panelInviteBtn">${ICONS.invite}<span>Invite</span></button>
+              <button type="button" class="mini-pill-btn" id="panelDoctorBtn" title="Run environment &amp; git health diagnostics">${ICONS.shield}<span>Doctor</span></button>
               <button type="button" class="mini-pill-btn" id="panelNewTaskBtn">${ICONS.plus}<span>Request</span></button>
             </div>
           </div>
@@ -1663,6 +1774,20 @@ function bindHandlers(): void {
     });
   });
 
+  document.getElementById('panelDoctorBtn')?.addEventListener('click', () => {
+    void invokeServerTool('colab_get_snapshot', { action: 'run_doctor', tab: rightTab });
+  });
+
+  document.getElementById('dismissErrorBannerBtn')?.addEventListener('click', () => {
+    lastErrorBanner = null;
+    renderApp();
+  });
+
+  document.getElementById('dismissDoctorBtn')?.addEventListener('click', () => {
+    doctorReport = null;
+    renderApp();
+  });
+
   document.getElementById('panelNewTaskBtn')?.addEventListener('click', () => {
     rightPanelOpen = true;
     rightTab = 'tasks';
@@ -1839,9 +1964,18 @@ app.ontoolinput = () => {
 };
 
 app.ontoolresult = (result) => {
-  const sc = (result as { structuredContent?: StudioSnapshot })?.structuredContent;
+  const typedRes = result as {
+    isError?: boolean;
+    content?: Array<{ type?: string; text?: string }>;
+    structuredContent?: StudioSnapshot;
+  };
+  const sc = typedRes?.structuredContent;
+  if (typedRes?.isError) {
+    lastErrorBanner = sc?.toast || typedRes?.content?.[0]?.text || 'Action failed.';
+  }
   if (sc) {
     snapshot = sc;
+    if (sc.doctor) doctorReport = sc.doctor;
     rightTab = normalizeRightTab(sc.active_tab);
     syncLocalChatPrefsFromSnapshot(sc);
     if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));

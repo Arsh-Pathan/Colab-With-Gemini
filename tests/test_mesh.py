@@ -727,6 +727,130 @@ class MeshSystemTests(unittest.TestCase):
             self.assertIn("checks", res["structuredContent"])
             self.assertFalse((repo / ".antigravity-mesh").exists())
 
+    def test_sha_cache_hit_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            (repo / "README.md").write_text("# Cache\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # Create a teammate branch with one request commit
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "agent/bob"], check=True, capture_output=True)
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+            req1 = mesh_core.write_immutable_record(
+                dirs["requests"],
+                "bob",
+                {"type": "CHANGE_REQUEST", "title": "First cached request", "target_agent": "alice-agent"},
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "bob req1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+            # Clean working tree .antigravity-mesh so requests are only in git refs
+            if (repo / ".antigravity-mesh").exists():
+                import shutil
+                shutil.rmtree(repo / ".antigravity-mesh")
+
+            mesh_core._MERGE_TREE_CACHE.clear()
+            mesh_core._CROSS_BRANCH_CACHE.clear()
+
+            state1 = mesh_core.load_mesh_state(repo)
+            self.assertEqual(len(state1.open_requests), 1)
+            self.assertEqual(state1.open_requests[0]["title"], "First cached request")
+            self.assertTrue(any(k[0] == str(repo.resolve()) for k in mesh_core._CROSS_BRANCH_CACHE))
+            self.assertTrue(any(k[0] == str(repo.resolve()) for k in mesh_core._MERGE_TREE_CACHE))
+
+            # Second poll with unchanged commit SHAs must skip ls-tree and merge-tree
+            real_run_git = mesh_core.run_git
+            expensive_calls: list[str] = []
+
+            def spy_run_git(r: Path, args: list[str], **kwargs):
+                if args and args[0] in ("ls-tree", "merge-tree"):
+                    expensive_calls.append(args[0])
+                return real_run_git(r, args, **kwargs)
+
+            with patch.object(mesh_core, "run_git", side_effect=spy_run_git):
+                state2 = mesh_core.load_mesh_state(repo)
+                self.assertEqual(len(state2.open_requests), 1)
+                self.assertEqual(expensive_calls, [])
+
+            # Commit a second request on agent/bob -> ref SHA changes -> cache invalidates automatically
+            subprocess.run(["git", "-C", str(repo), "checkout", "agent/bob"], check=True, capture_output=True)
+            mesh_core.ensure_mesh_dirs(repo)
+            mesh_core.write_immutable_record(
+                dirs["requests"],
+                "bob",
+                {"type": "CHANGE_REQUEST", "title": "Second fresh request", "target_agent": "alice-agent"},
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "bob req2"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+            if (repo / ".antigravity-mesh").exists():
+                import shutil
+                shutil.rmtree(repo / ".antigravity-mesh")
+
+            state3 = mesh_core.load_mesh_state(repo)
+            self.assertEqual(len(state3.open_requests), 2)
+            self.assertEqual({r["title"] for r in state3.open_requests}, {"First cached request", "Second fresh request"})
+
+    def test_autopilot_run_forever_survives_transient_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, "alice")
+            mesh_core.ensure_mesh_dirs(repo)
+            daemon = AutopilotDaemon(repo_root=repo, poll_interval=0.01, dry_run=True)
+            daemon.set_enabled(True)
+
+            calls = 0
+            recorded_errors: list[Optional[str]] = []
+            real_write_status = daemon.write_status
+
+            def capture_write_status(state_label: str, active_item=None, last_error: Optional[str] = None) -> None:
+                if last_error:
+                    recorded_errors.append(last_error)
+                real_write_status(state_label, active_item=active_item, last_error=last_error)
+
+            def flaky_step() -> bool:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("transient disk lock")
+                daemon.set_enabled(False)
+                return False
+
+            with (
+                patch.object(daemon, "write_status", side_effect=capture_write_status),
+                patch.object(daemon, "run_step", side_effect=flaky_step),
+            ):
+                rc = daemon.run_forever()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, 2)
+            self.assertTrue(any("Transient error: transient disk lock" in err for err in recorded_errors))
+
+    def test_resolve_workspace_file_path_and_setup_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "alice"], check=True, capture_output=True)
+            src_file = repo / "app.py"
+            src_file.write_text("print('ok')\n", encoding="utf-8")
+
+            server = ColabStudioServer(data_dir=Path(tmp) / "data")
+            resolved = server.resolve_workspace(str(src_file))
+            self.assertEqual(resolved, repo.resolve())
+
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "nul" if os.name == "nt" else "/dev/null"}):
+                snap = server.build_snapshot(repo)
+                self.assertTrue(any("user.email" in w for w in snap["setup_warnings"]))
+
+                res = server.call_tool("colab_get_snapshot", {"workspace": str(repo), "action": "run_doctor"})
+                self.assertFalse(res.get("isError", False))
+                doctor = res["structuredContent"].get("doctor")
+                self.assertIsNotNone(doctor)
+                self.assertTrue(any(c["name"] == "git_user_email" for c in doctor["checks"]))
+
 
 if __name__ == "__main__":
     unittest.main()

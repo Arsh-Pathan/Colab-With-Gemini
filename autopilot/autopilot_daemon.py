@@ -35,6 +35,7 @@ from mesh_core import (  # noqa: E402
     LOCAL_AUTOPILOT_ENABLED,
     LOCAL_AUTOPILOT_STATUS,
     MeshState,
+    atomic_replace_with_retry,
     ensure_agent_branch,
     ensure_mesh_dirs,
     find_repo_root,
@@ -157,10 +158,13 @@ class AutopilotDaemon:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump(payload, handle, indent=2)
                 handle.write("\n")
-            os.replace(tmp_name, self.status_file_path)
+            atomic_replace_with_retry(tmp_name, self.status_file_path)
         except Exception:
             if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
             raise
 
     def pick_next_work_item(self, state: MeshState) -> Optional[WorkItem]:
@@ -612,7 +616,15 @@ class AutopilotDaemon:
                 print("[autopilot] Autopilot toggle is OFF; stopping cleanly.", file=sys.stderr)
                 break
 
-            worked = self.run_step()
+            try:
+                worked = self.run_step()
+            except Exception as exc:
+                print(f"[autopilot] Unexpected error in run_step: {exc}", file=sys.stderr)
+                try:
+                    self.write_status("Idle", last_error=f"Transient error: {exc}")
+                except OSError:
+                    pass
+                worked = False
             if self.once:
                 break
             if not self.is_enabled() or self.stop_requested:

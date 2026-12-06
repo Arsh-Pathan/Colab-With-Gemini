@@ -56,6 +56,7 @@ from mesh_core import (  # noqa: E402
     load_mesh_state,
     merge_agent_branch_into_main,
     run_doctor,
+    run_git,
     utc_now_iso,
     write_immutable_record,
 )
@@ -360,10 +361,13 @@ class ColabStudioServer:
     def resolve_workspace(self, requested: Optional[str] = None) -> Path:
         if requested and requested.strip():
             req_path = Path(requested.strip())
-            if req_path.exists() and req_path.is_dir():
-                root = find_repo_root(req_path)
-                self._remember_workspace(root)
-                return root
+            if req_path.exists():
+                if req_path.is_file():
+                    req_path = req_path.parent
+                if req_path.is_dir():
+                    root = find_repo_root(req_path)
+                    self._remember_workspace(root)
+                    return root
 
         candidates: List[Path] = []
         for env_key in ("COLAB_WORKSPACE", "ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER"):
@@ -472,6 +476,7 @@ class ColabStudioServer:
         active_tab: str = "agents",
         inline_mode: bool = False,
         toast: Optional[str] = None,
+        doctor: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         state = load_mesh_state(repo_root)
         autopilot = self._read_autopilot_status(repo_root, state.agent_id, state.current_branch)
@@ -583,12 +588,28 @@ class ColabStudioServer:
         if str(state.repo_root) not in recent_ws:
             recent_ws.insert(0, str(state.repo_root))
 
+        git_repo_flag = is_git_repo(state.repo_root)
+        setup_warnings: List[str] = []
+        if git_repo_flag:
+            email_proc = run_git(state.repo_root, ["config", "user.email"])
+            if email_proc.returncode != 0 or not email_proc.stdout.strip():
+                setup_warnings.append(
+                    'Git email is unset — commits will fail. Run: git config user.email "you@example.com"'
+                )
+            name_proc = run_git(state.repo_root, ["config", "user.name"])
+            if name_proc.returncode != 0 or not name_proc.stdout.strip():
+                setup_warnings.append(
+                    'Git user.name is unset. Run: git config user.name "<your-handle>"'
+                )
+
         return {
             "workspace_root": str(state.repo_root),
             "workspace_name": state.repo_root.name,
-            "is_git_repo": is_git_repo(state.repo_root),
+            "is_git_repo": git_repo_flag,
             "mesh_initialized": is_mesh_initialized(state.repo_root),
             "has_origin": has_origin_remote(state.repo_root),
+            "setup_warnings": setup_warnings,
+            "doctor": doctor,
             "recent_workspaces": recent_ws[:8],
             "origin_url": get_origin_url(repo_root),
             "invite_prompt": build_invite_prompt(state),
@@ -753,6 +774,7 @@ class ColabStudioServer:
                                 "release_task",
                                 "complete_task",
                                 "toggle_autopilot",
+                                "run_doctor",
                             ],
                             "description": "Optional Studio action to perform before returning the snapshot.",
                         },
@@ -1131,9 +1153,27 @@ class ColabStudioServer:
             inline_mode = name == "colab_board_card"
             action_ok = True
             toast_msg: Optional[str] = None
+            doctor_report: Optional[Dict[str, Any]] = None
             if name == "colab_get_snapshot":
-                action_ok, toast_msg = self._handle_snapshot_action(repo_root, git_user, args)
-            snap = self.build_snapshot(repo_root, active_tab=tab, inline_mode=inline_mode, toast=toast_msg)
+                action = str(args.get("action") or "snapshot").strip().lower()
+                if action == "run_doctor":
+                    doctor_report = run_doctor(repo_root)
+                    action_ok = True
+                    warn_count = len(doctor_report.get("warnings") or [])
+                    toast_msg = (
+                        "All health checks passed."
+                        if warn_count == 0
+                        else f"Doctor found {warn_count} warning(s)."
+                    )
+                else:
+                    action_ok, toast_msg = self._handle_snapshot_action(repo_root, git_user, args)
+            snap = self.build_snapshot(
+                repo_root,
+                active_tab=tab,
+                inline_mode=inline_mode,
+                toast=toast_msg,
+                doctor=doctor_report,
+            )
             summary_txt = toast_msg or (
                 f"ColabWithGemini Studio opened for {snap['workspace_name']} "
                 f"(@{snap['agent_id']} on {snap['current_branch']}): "

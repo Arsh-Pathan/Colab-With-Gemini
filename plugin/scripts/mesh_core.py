@@ -156,6 +156,13 @@ def _atomic_replace_with_retry(src: str, dst: Path, retries: int = 6) -> None:
         raise last_exc
 
 
+atomic_replace_with_retry = _atomic_replace_with_retry
+
+_CACHE_MAX_ENTRIES = 64
+_MERGE_TREE_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_CROSS_BRANCH_CACHE: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], Dict[str, List[Dict[str, Any]]]] = {}
+
+
 def run_git(
     repo_root: Path,
     args: List[str],
@@ -567,6 +574,24 @@ def check_branch_mergeability(
         else:
             return result
 
+    base_sha_proc = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
+    src_sha_proc = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{source_ref}^{{commit}}"])
+    cache_key: Optional[Tuple[str, str, str]] = None
+    if base_sha_proc.returncode == 0 and src_sha_proc.returncode == 0:
+        cache_key = (
+            str(repo_root.resolve()),
+            base_sha_proc.stdout.strip(),
+            src_sha_proc.stdout.strip(),
+        )
+        cached = _MERGE_TREE_CACHE.get(cache_key)
+        if cached is not None:
+            return {
+                "clean": bool(cached["clean"]),
+                "ahead": int(cached["ahead"]),
+                "behind": int(cached["behind"]),
+                "conflicts": list(cached["conflicts"]),
+            }
+
     ahead_proc = run_git(repo_root, ["rev-list", "--left-right", "--count", f"{base}...{source_ref}"])
     if ahead_proc.returncode == 0 and ahead_proc.stdout.strip():
         parts = ahead_proc.stdout.strip().split()
@@ -575,6 +600,10 @@ def check_branch_mergeability(
             result["ahead"] = int(parts[1])
 
     if result["ahead"] == 0:
+        if cache_key is not None:
+            if len(_MERGE_TREE_CACHE) >= _CACHE_MAX_ENTRIES:
+                _MERGE_TREE_CACHE.pop(next(iter(_MERGE_TREE_CACHE)))
+            _MERGE_TREE_CACHE[cache_key] = {**result, "conflicts": list(result["conflicts"])}
         return result
 
     mt_proc = run_git(
@@ -591,6 +620,11 @@ def check_branch_mergeability(
                 continue
             conflict_files.append(ln)
         result["conflicts"] = conflict_files[:20]
+
+    if cache_key is not None:
+        if len(_MERGE_TREE_CACHE) >= _CACHE_MAX_ENTRIES:
+            _MERGE_TREE_CACHE.pop(next(iter(_MERGE_TREE_CACHE)))
+        _MERGE_TREE_CACHE[cache_key] = {**result, "conflicts": list(result["conflicts"])}
     return result
 
 
@@ -794,7 +828,7 @@ def _read_cross_branch_mesh_records(
         repo_root,
         [
             "for-each-ref",
-            "--format=%(refname)",
+            "--format=%(refname)\t%(objectname)",
             "refs/heads/main",
             "refs/heads/master",
             "refs/heads/agent/",
@@ -807,9 +841,38 @@ def _read_cross_branch_mesh_records(
     if refs_proc.returncode != 0 or not refs_proc.stdout.strip():
         return collected
 
+    parsed_refs: List[Tuple[str, str]] = []
+    for ln in refs_proc.stdout.splitlines():
+        ln = ln.strip()
+        if not ln or "\t" not in ln:
+            continue
+        ref_name, ref_sha = ln.split("\t", 1)
+        parsed_refs.append((ref_name.strip(), ref_sha.strip()))
+
+    if not parsed_refs:
+        return collected
+
+    cache_key = (str(repo_root.resolve()), tuple(sorted(parsed_refs)))
+    cached_raw = _CROSS_BRANCH_CACHE.get(cache_key)
+    if cached_raw is not None:
+        for subdir, recs in cached_raw.items():
+            for rec in recs:
+                fname = str(rec.get("_filename") or "")
+                if not fname or fname in seen_by_subdir[subdir]:
+                    continue
+                seen_by_subdir[subdir].add(fname)
+                collected[subdir].append(dict(rec))
+        return collected
+
+    raw_records: Dict[str, List[Dict[str, Any]]] = {
+        REQUESTS_SUBDIR: [],
+        CLAIMS_SUBDIR: [],
+        EVENTS_SUBDIR: [],
+    }
+    raw_seen: Dict[str, set[str]] = {k: set() for k in raw_records}
     blobs_to_read: List[Tuple[str, str, str]] = []
     prefix = f"{MESH_DIR_NAME}/"
-    for ref in [ln.strip() for ln in refs_proc.stdout.splitlines() if ln.strip()]:
+    for ref, _sha in parsed_refs:
         ls_proc = run_git(
             repo_root,
             ["ls-tree", "-r", "--format=%(objectname)\t%(path)", ref, "--", MESH_DIR_NAME],
@@ -827,65 +890,75 @@ def _read_cross_branch_mesh_records(
             if len(parts) != 3:
                 continue
             subdir, fname = parts[1], parts[2]
-            if subdir not in collected or fname.startswith("."):
+            if subdir not in raw_records or fname.startswith("."):
                 continue
-            if fname in seen_by_subdir[subdir]:
+            if fname in raw_seen[subdir]:
                 continue
-            seen_by_subdir[subdir].add(fname)
+            raw_seen[subdir].add(fname)
             blobs_to_read.append((oid.strip(), subdir, fname))
 
-    if not blobs_to_read:
-        return collected
-
-    batch_input = ("\n".join(oid for oid, _, _ in blobs_to_read) + "\n").encode("utf-8")
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "cat-file", "--batch"],
-            input=batch_input,
-            capture_output=True,
-            timeout=25,
-        )
-    except Exception:
-        return collected
-
-    if proc.returncode != 0 or not proc.stdout:
-        return collected
-
-    buf = proc.stdout
-    pos = 0
-    total = len(buf)
-    for _oid, subdir, fname in blobs_to_read:
-        if pos >= total:
-            break
-        nl = buf.find(b"\n", pos)
-        if nl == -1:
-            break
-        header = buf[pos:nl].decode("utf-8", errors="replace").strip()
-        pos = nl + 1
-        hparts = header.split()
-        if len(hparts) < 3 or hparts[1] != "blob" or not hparts[2].isdigit():
-            continue
-        size = int(hparts[2])
-        raw_blob = buf[pos : pos + size]
-        pos += size
-        if pos < total and buf[pos : pos + 1] == b"\r":
-            pos += 1
-        if pos < total and buf[pos : pos + 1] == b"\n":
-            pos += 1
+    if blobs_to_read:
+        batch_input = ("\n".join(oid for oid, _, _ in blobs_to_read) + "\n").encode("utf-8")
         try:
-            data = json.loads(raw_blob.decode("utf-8", errors="replace"))
-            if not isinstance(data, dict):
-                continue
-            stem = fname[:-5] if fname.lower().endswith(".json") else fname
-            data.setdefault("id", stem)
-            data["_filename"] = fname
-            data["_source"] = "git-ref"
-            if "timestamp_ms" not in data:
-                ts_prefix = stem.split("-", 1)[0]
-                data["timestamp_ms"] = int(ts_prefix) if ts_prefix.isdigit() else 0
-            collected[subdir].append(data)
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "cat-file", "--batch"],
+                input=batch_input,
+                capture_output=True,
+                timeout=25,
+            )
         except Exception:
-            continue
+            return collected
+
+        if proc.returncode != 0 or not proc.stdout:
+            return collected
+
+        buf = proc.stdout
+        pos = 0
+        total = len(buf)
+        for _oid, subdir, fname in blobs_to_read:
+            if pos >= total:
+                break
+            nl = buf.find(b"\n", pos)
+            if nl == -1:
+                break
+            header = buf[pos:nl].decode("utf-8", errors="replace").strip()
+            pos = nl + 1
+            hparts = header.split()
+            if len(hparts) < 3 or hparts[1] != "blob" or not hparts[2].isdigit():
+                continue
+            size = int(hparts[2])
+            raw_blob = buf[pos : pos + size]
+            pos += size
+            if pos < total and buf[pos : pos + 1] == b"\r":
+                pos += 1
+            if pos < total and buf[pos : pos + 1] == b"\n":
+                pos += 1
+            try:
+                data = json.loads(raw_blob.decode("utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    continue
+                stem = fname[:-5] if fname.lower().endswith(".json") else fname
+                data.setdefault("id", stem)
+                data["_filename"] = fname
+                data["_source"] = "git-ref"
+                if "timestamp_ms" not in data:
+                    ts_prefix = stem.split("-", 1)[0]
+                    data["timestamp_ms"] = int(ts_prefix) if ts_prefix.isdigit() else 0
+                raw_records[subdir].append(data)
+            except Exception:
+                continue
+
+    if len(_CROSS_BRANCH_CACHE) >= _CACHE_MAX_ENTRIES:
+        _CROSS_BRANCH_CACHE.pop(next(iter(_CROSS_BRANCH_CACHE)))
+    _CROSS_BRANCH_CACHE[cache_key] = raw_records
+
+    for subdir, recs in raw_records.items():
+        for rec in recs:
+            fname = str(rec.get("_filename") or "")
+            if not fname or fname in seen_by_subdir[subdir]:
+                continue
+            seen_by_subdir[subdir].add(fname)
+            collected[subdir].append(dict(rec))
 
     return collected
 
@@ -1107,7 +1180,13 @@ def merge_agent_branch_into_main(repo_root: Path, branch_name: str) -> Tuple[boo
         return False, f"Could not checkout {main_branch}: {co_proc.stderr.strip()}"
 
     if has_origin_remote(repo_root) and remote_branch_exists(repo_root, main_branch):
-        run_git(repo_root, ["pull", "--ff-only", "origin", main_branch], timeout=30)
+        ff_proc = run_git(repo_root, ["pull", "--ff-only", "origin", main_branch], timeout=30)
+        if ff_proc.returncode != 0:
+            return (
+                False,
+                f"Cannot fast-forward {main_branch} from origin/{main_branch}: "
+                f"{ff_proc.stderr.strip() or ff_proc.stdout.strip()}",
+            )
 
     merge_proc = run_git(
         repo_root,
