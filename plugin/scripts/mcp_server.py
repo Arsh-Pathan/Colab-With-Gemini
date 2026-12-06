@@ -351,9 +351,14 @@ class ColabStudioServer:
         return {}
 
     def resolve_workspace(self, requested: Optional[str] = None) -> Path:
-        candidates: List[Path] = []
         if requested and requested.strip():
-            candidates.append(Path(requested.strip()))
+            req_path = Path(requested.strip())
+            if req_path.exists() and req_path.is_dir():
+                root = find_repo_root(req_path)
+                self._remember_workspace(root)
+                return root
+
+        candidates: List[Path] = []
         for env_key in ("COLAB_WORKSPACE", "ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER"):
             val = os.environ.get(env_key, "").strip()
             if val:
@@ -574,6 +579,7 @@ class ColabStudioServer:
         return {
             "workspace_root": str(state.repo_root),
             "workspace_name": state.repo_root.name,
+            "is_git_repo": (state.repo_root / ".git").exists(),
             "recent_workspaces": recent_ws[:8],
             "origin_url": get_origin_url(repo_root),
             "invite_prompt": build_invite_prompt(state),

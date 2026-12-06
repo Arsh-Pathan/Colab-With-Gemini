@@ -116,6 +116,7 @@ interface ChatState {
 interface StudioSnapshot {
   workspace_root: string;
   workspace_name: string;
+  is_git_repo?: boolean;
   recent_workspaces?: string[];
   origin_url?: string;
   invite_prompt?: string;
@@ -907,6 +908,19 @@ function renderPlusPopover(): string {
 
 function renderRightAgentsTab(s: StudioSnapshot): string {
   const sidePane = isNormalChatSidePane();
+  const notGitBanner =
+    s.is_git_repo === false
+      ? `<div class="mesh-mini-item" style="border-color:rgba(216,181,84,0.35)">
+          <div style="font-size:12px;font-weight:600;color:var(--ag-warning)">Git not initialized in ${esc(s.workspace_name)}</div>
+          <div class="muted-xs">Multi-agent collaboration needs a Git repo with <code>agent/&lt;user&gt;</code> branches.</div>
+          ${
+            sidePane
+              ? `<button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Initialize Git in ${s.workspace_root}, create an initial commit on main, and check out branch agent/${s.git_user}.`)}">${ICONS.play}<span>Initialize Git in Chat</span></button>`
+              : ''
+          }
+        </div>`
+      : '';
+
   const rosterHtml = s.roster
     .map((m) => {
       const chatPrompt = m.is_self
@@ -938,10 +952,18 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
     })
     .join('');
 
-  const recentFeed = s.feed.slice(-5).reverse();
+  // Show real collaboration items (requests, peer questions/answers, claims, handoffs, completions);
+  // filter out noisy self STATUS_UPDATE chatter.
+  const meaningfulFeed = s.feed.filter(
+    (item) => item.type !== 'STATUS_UPDATE' || item.agent_id !== s.agent_id,
+  );
+  const recentFeed = meaningfulFeed.slice(-5).reverse();
   const activityHtml =
     recentFeed.length === 0
-      ? `<div class="muted-xs" style="padding:8px 4px">No mesh activity yet.</div>`
+      ? `<div class="mesh-mini-item">
+          <div style="font-size:12px;font-weight:500;color:var(--ag-fg)">No teammate requests or handoffs yet</div>
+          <div class="muted-xs">${s.roster.length <= 1 ? 'Invite a teammate or click + Request to create your first shared task.' : 'Waiting for @agent questions, change requests, or code handoffs.'}</div>
+        </div>`
       : recentFeed
           .map((item) => {
             const firstFile = item.files_changed && item.files_changed[0];
@@ -965,14 +987,15 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
           .join('');
 
   return `
+    ${notGitBanner}
     <div class="panel-section-label">
       <span>Connected Teammates</span>
       <span>${s.roster.length}</span>
     </div>
     ${rosterHtml}
     <div class="panel-section-label" style="margin-top:6px">
-      <span>Recent Mesh Feed</span>
-      <span>${s.feed.length}</span>
+      <span>Collaboration Feed</span>
+      <span>${meaningfulFeed.length}</span>
     </div>
     ${activityHtml}
   `;
