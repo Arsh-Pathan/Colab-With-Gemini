@@ -122,7 +122,10 @@ const html = `<!DOCTYPE html>
   .ag-frame {
     display: flex;
     flex-direction: column;
+    width: 100%;
+    max-width: 100%;
     height: 100vh;
+    overflow: hidden;
     background:
       radial-gradient(1px 1px at 14% 22%, rgba(255,255,255,0.18), transparent),
       radial-gradient(1px 1px at 78% 18%, rgba(255,255,255,0.14), transparent),
@@ -202,8 +205,10 @@ const html = `<!DOCTYPE html>
   .ag-workspace {
     flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
     display: flex;
     position: relative;
+    overflow: hidden;
   }
   .ag-chat-col {
     flex: 1 1 auto;
@@ -794,7 +799,7 @@ const html = `<!DOCTYPE html>
     background: var(--ag-hover);
   }
   .mini-pill-btn:disabled { opacity: 0.4; cursor: default; }
-  .mini-pill-btn.grow { flex: 1 1 0; }
+  .mini-pill-btn.grow { flex: 1 1 0; min-width: 0; }
 
   .avatar {
     position: relative;
@@ -912,6 +917,39 @@ const html = `<!DOCTYPE html>
   }
   .colab-panel-rail.collapsed { display: none; }
 
+  .ag-frame.side-pane-mode .ag-topbar { padding: 0 10px; gap: 6px; min-width: 0; }
+  .ag-frame.side-pane-mode .topbar-left { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  .ag-frame.side-pane-mode .crumb-btn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .ag-frame.side-pane-mode .branch-chip { max-width: 96px; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 1; }
+  @media (max-width: 390px) {
+    .ag-frame.side-pane-mode .branch-chip { display: none; }
+  }
+  .ag-frame.side-pane-mode .top-pill { padding: 0 8px; height: 26px; font-size: 11.5px; }
+  .ag-frame.side-pane-mode .colab-panel-rail.side-pane-full {
+    position: static;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 8px 10px 10px;
+    box-shadow: none;
+    background: transparent;
+    overflow: hidden;
+  }
+  .ag-frame.side-pane-mode .colab-panel-card { min-width: 0; max-width: 100%; width: 100%; }
+  .ag-frame.side-pane-mode .panel-scroll { min-width: 0; }
+  .ag-frame.side-pane-mode .agent-card,
+  .ag-frame.side-pane-mode .mesh-mini-item { min-width: 0; max-width: 100%; }
+  .ag-frame.side-pane-mode .agent-actions { flex-wrap: wrap; }
+  .ag-frame.side-pane-mode .mesh-mini-head { flex-wrap: wrap; }
+  .side-pane-cards {
+    padding: 8px 10px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: none;
+  }
+
   .error-strip {
     padding: 8px 12px;
     border-radius: 9px;
@@ -923,9 +961,9 @@ const html = `<!DOCTYPE html>
 
   #toastBanner {
     position: fixed;
-    bottom: 96px;
+    top: 54px;
     left: 50%;
-    transform: translateX(-50%) translateY(8px);
+    transform: translateX(-50%) translateY(-6px);
     background: var(--ag-card);
     color: var(--ag-fg);
     border: 1px solid var(--ag-line-strong);

@@ -185,7 +185,14 @@ let inviteModalOpen = false;
 let workspaceModalOpen = false;
 let inviteNoteDraft = '';
 let busyLabel: string | null = null;
+let canSendMessage = false;
+let canUpdateContext = false;
+let forceSidePanePreview = false;
 let toastTimer: number | undefined;
+
+function isNormalChatSidePane(): boolean {
+  return canSendMessage || forceSidePanePreview || Boolean(snapshot?.inline_mode);
+}
 
 const ICONS = {
   gemini4Color: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -232,6 +239,7 @@ const ICONS = {
   chevron: `<svg class="icon icon-xs" viewBox="0 0 16 16"><path d="M4.5 6.2 8 9.8l3.5-3.6"/></svg>`,
   check: `<svg class="icon" viewBox="0 0 16 16"><path d="M3.2 8.4 6.5 11.7 13 4.8"/></svg>`,
   share: `<svg class="icon" viewBox="0 0 16 16"><path d="M10.5 3.5 13.5 6.5 10.5 9.5"/><path d="M13.2 6.5H6.8A3.3 3.3 0 0 0 3.5 9.8v2.7"/></svg>`,
+  pin: `<svg class="icon" viewBox="0 0 16 16"><path d="M9.5 2.5 13.5 6.5 12 8l-1.5-.5-3 3 .5 1.5L6.5 13.5 4.2 11.2 2 13.5M4.8 10.6 2.5 8.3 4 6.8l1.5.5 3-3L8 2.8 9.5 2.5"/></svg>`,
 };
 
 function esc(val: unknown): string {
@@ -610,12 +618,47 @@ async function openFileInSidePane(relFile: string): Promise<void> {
   }
 }
 
-function renderChatArea(s: StudioSnapshot): string {
-  const msgs = s.chat?.messages || [];
-  const models = s.models || [];
-  const activeModelMeta = models.find((m) => m.id === selectedModel);
+async function sendToNativeChat(promptText: string): Promise<void> {
+  if (window.location.search.includes('demo=1')) {
+    showToast('Sent to normal Antigravity chat');
+    return;
+  }
+  if (!canSendMessage) {
+    await sendChatTurn(promptText);
+    return;
+  }
+  try {
+    await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: promptText }],
+    });
+    showToast('Sent to conversation');
+  } catch (err) {
+    showToast(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
-  const cardsHtml = `
+async function pinToNativeChat(contextText: string): Promise<void> {
+  if (window.location.search.includes('demo=1')) {
+    showToast('Pinned to your next prompt');
+    return;
+  }
+  if (!canUpdateContext) {
+    showToast('Context pin requires an active conversation');
+    return;
+  }
+  try {
+    await app.updateModelContext({
+      content: [{ type: 'text', text: contextText }],
+    });
+    showToast('Pinned to your next prompt');
+  } catch (err) {
+    showToast(`Attach failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function renderUtilityCards(s: StudioSnapshot): string {
+  return `
     ${s.autopilot.last_error ? `<div class="error-strip">${esc(s.autopilot.last_error)}</div>` : ''}
     ${
       workspaceModalOpen
@@ -666,6 +709,13 @@ function renderChatArea(s: StudioSnapshot): string {
           </section>`
         : ''
     }`;
+}
+
+function renderChatArea(s: StudioSnapshot): string {
+  const msgs = s.chat?.messages || [];
+  const models = s.models || [];
+  const activeModelMeta = models.find((m) => m.id === selectedModel);
+  const cardsHtml = renderUtilityCards(s);
 
   if (msgs.length === 0 && !pendingUserMessage) {
     return `${cardsHtml}
@@ -845,9 +895,14 @@ function renderPlusPopover(): string {
 }
 
 function renderRightAgentsTab(s: StudioSnapshot): string {
+  const sidePane = isNormalChatSidePane();
   const rosterHtml = s.roster
-    .map(
-      (m) => `<div class="agent-card">
+    .map((m) => {
+      const chatPrompt = m.is_self
+        ? `Check my active branch ${m.branch} and summarize any open Colab mesh requests or peer questions for @${m.agent_id}.`
+        : `Coordinate with @${m.agent_id} (branch ${m.branch}) on .antigravity-mesh/ and send an AGENT_QUESTION or status update as needed.`;
+      const pinCtx = `[Colab Teammate @${m.agent_id} | Persona: ${m.persona.title} | Branch: ${m.branch} | Active: ${m.claimed_count}, Done: ${m.completed_count}]`;
+      return `<div class="agent-card">
         <div class="agent-card-top">
           ${renderAvatar(m.agent_id, m.persona)}
           <div class="agent-meta">
@@ -860,11 +915,16 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
           </div>
         </div>
         <div class="agent-actions">
-          <button type="button" class="mini-pill-btn grow" data-mention-agent="${esc(m.agent_id)}">@Mention in Chat</button>
+          ${
+            sidePane
+              ? `<button type="button" class="mini-pill-btn grow" data-run-in-chat="${esc(chatPrompt)}">${ICONS.play}<span>Ask in Chat</span></button>
+                 ${canUpdateContext ? `<button type="button" class="mini-pill-btn" data-native-pin="${esc(pinCtx)}" title="Pin to next prompt">${ICONS.pin}</button>` : ''}`
+              : `<button type="button" class="mini-pill-btn grow" data-mention-agent="${esc(m.agent_id)}">@Mention in Chat</button>`
+          }
           <button type="button" class="mini-pill-btn" data-open-assign="${esc(m.agent_id)}">Assign</button>
         </div>
-      </div>`,
-    )
+      </div>`;
+    })
     .join('');
 
   const recentFeed = s.feed.slice(-5).reverse();
@@ -874,6 +934,7 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
       : recentFeed
           .map((item) => {
             const firstFile = item.files_changed && item.files_changed[0];
+            const pinCtx = `[Colab ${item.type} ${item.id}] @${item.agent_id} -> @${item.to || 'all'}: ${item.title || item.message || item.summary}`;
             return `<div class="mesh-mini-item">
               <div class="mesh-mini-head">
                 <span><strong>@${esc(item.agent_id)}</strong> → @${esc(item.to || 'all')}</span>
@@ -884,6 +945,7 @@ function renderRightAgentsTab(s: StudioSnapshot): string {
                 <span class="tiny-badge">${esc(item.type.replace(/_/g, ' '))}</span>
                 <div style="display:flex;gap:4px">
                   ${firstFile ? `<button type="button" class="mini-pill-btn" data-open-file="${esc(firstFile)}">File</button>` : ''}
+                  ${sidePane && canUpdateContext ? `<button type="button" class="mini-pill-btn" data-native-pin="${esc(pinCtx)}" title="Pin to next prompt">${ICONS.pin}</button>` : ''}
                   <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Review mesh update ${item.id} from @${item.agent_id}: "${item.title || item.message || item.summary}"`)}">Chat</button>
                 </div>
               </div>
@@ -1033,12 +1095,82 @@ function renderApp(): void {
   const currentModelMeta = models.find((m) => m.id === selectedModel) || models[0];
   const currentModeMeta = EXECUTION_MODE_OPTIONS.find((m) => m.id === selectedExecMode) || EXECUTION_MODE_OPTIONS[0];
 
+  const sidePane = isNormalChatSidePane();
   const rightBody =
     rightTab === 'agents'
       ? renderRightAgentsTab(s)
       : rightTab === 'tasks'
         ? renderRightTasksTab(s)
         : renderRightBranchesTab(s);
+
+  const panelMarkup = `
+        <aside class="colab-panel-rail ${sidePane ? 'side-pane-full' : rightPanelOpen ? '' : 'collapsed'}">
+          <div class="colab-panel-card">
+            <div class="colab-panel-head">
+              <div class="panel-title-wrap">
+                <span class="live-dot online"></span>
+                <span>Colab Agents</span>
+              </div>
+              <button
+                type="button"
+                class="ap-switch ${isAutopilotOn ? 'on' : ''}"
+                id="apToggleBtn"
+                title="Toggle Autonomous Autopilot (${ap.consecutive_turns}/${ap.max_turns} turns)"
+              >
+                <span>Autopilot: ${isAutopilotOn ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+
+            <div class="panel-tabs">
+              <button type="button" class="panel-tab ${rightTab === 'agents' ? 'active' : ''}" data-right-tab="agents">
+                <span>Agents</span><span class="panel-tab-count">${s.roster.length}</span>
+              </button>
+              <button type="button" class="panel-tab ${rightTab === 'tasks' ? 'active' : ''}" data-right-tab="tasks">
+                <span>Tasks</span><span class="panel-tab-count">${s.counts.open_requests}</span>
+              </button>
+              <button type="button" class="panel-tab ${rightTab === 'branches' ? 'active' : ''}" data-right-tab="branches">
+                <span>Branches</span><span class="panel-tab-count">${s.branches.length}</span>
+              </button>
+            </div>
+
+            <div class="panel-scroll">
+              ${rightBody}
+            </div>
+
+            <div class="panel-footer">
+              <button type="button" class="mini-pill-btn grow" id="panelInviteBtn">${ICONS.invite}<span>Invite Teammate</span></button>
+              <button type="button" class="mini-pill-btn" id="panelNewTaskBtn">${ICONS.plus}<span>Request</span></button>
+            </div>
+          </div>
+        </aside>`;
+
+  if (sidePane) {
+    const cardsHtml = renderUtilityCards(s).trim();
+    root.innerHTML = `
+      <div class="ag-frame side-pane-mode ${s.inline_mode ? 'inline-card' : ''}">
+        <header class="ag-topbar">
+          <div class="topbar-left">
+            ${ICONS.colabBrandMark(17)}
+            <button type="button" class="crumb-btn" id="wsBtn" title="${esc(s.workspace_root)}">${esc(s.workspace_name)}</button>
+            <span class="branch-chip">${esc(s.current_branch)}</span>
+          </div>
+          <div class="topbar-right">
+            <button type="button" class="top-pill ${inviteModalOpen ? 'active' : ''}" id="inviteBtn" title="Copy teammate invite prompt">
+              ${ICONS.invite}<span>Invite</span>
+            </button>
+            <button type="button" class="top-pill" id="syncBtn" title="Sync .antigravity-mesh/ with origin" ${busyLabel ? 'disabled' : ''}>
+              ${ICONS.sync}<span>${busyLabel === 'colab_sync_remote' ? 'Syncing' : 'Sync'}</span>
+            </button>
+          </div>
+        </header>
+        ${cardsHtml ? `<div class="side-pane-cards">${cardsHtml}</div>` : ''}
+        <div class="ag-workspace">
+          ${panelMarkup}
+        </div>
+      </div>`;
+    bindHandlers();
+    return;
+  }
 
   root.innerHTML = `
     <div class="ag-frame ${s.inline_mode ? 'inline-card' : ''}">
@@ -1142,46 +1274,7 @@ function renderApp(): void {
             </div>
           </div>
         </main>
-
-        <aside class="colab-panel-rail ${rightPanelOpen ? '' : 'collapsed'}">
-          <div class="colab-panel-card">
-            <div class="colab-panel-head">
-              <div class="panel-title-wrap">
-                <span class="live-dot online"></span>
-                <span>Colab Agents</span>
-              </div>
-              <button
-                type="button"
-                class="ap-switch ${isAutopilotOn ? 'on' : ''}"
-                id="apToggleBtn"
-                title="Toggle Autonomous Autopilot (${ap.consecutive_turns}/${ap.max_turns} turns)"
-              >
-                <span>Autopilot: ${isAutopilotOn ? 'ON' : 'OFF'}</span>
-              </button>
-            </div>
-
-            <div class="panel-tabs">
-              <button type="button" class="panel-tab ${rightTab === 'agents' ? 'active' : ''}" data-right-tab="agents">
-                <span>Agents</span><span class="panel-tab-count">${s.roster.length}</span>
-              </button>
-              <button type="button" class="panel-tab ${rightTab === 'tasks' ? 'active' : ''}" data-right-tab="tasks">
-                <span>Tasks</span><span class="panel-tab-count">${s.counts.open_requests}</span>
-              </button>
-              <button type="button" class="panel-tab ${rightTab === 'branches' ? 'active' : ''}" data-right-tab="branches">
-                <span>Branches</span><span class="panel-tab-count">${s.branches.length}</span>
-              </button>
-            </div>
-
-            <div class="panel-scroll">
-              ${rightBody}
-            </div>
-
-            <div class="panel-footer">
-              <button type="button" class="mini-pill-btn grow" id="panelInviteBtn">${ICONS.invite}<span>Invite Teammate</span></button>
-              <button type="button" class="mini-pill-btn" id="panelNewTaskBtn">${ICONS.plus}<span>Request</span></button>
-            </div>
-          </div>
-        </aside>
+        ${panelMarkup}
       </div>
     </div>`;
 
@@ -1537,7 +1630,19 @@ function bindHandlers(): void {
   document.querySelectorAll<HTMLElement>('[data-run-in-chat]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const prompt = btn.dataset.runInChat;
-      if (prompt) void sendChatTurn(prompt);
+      if (!prompt) return;
+      if (isNormalChatSidePane()) {
+        void sendToNativeChat(prompt);
+      } else {
+        void sendChatTurn(prompt);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-native-pin]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ctx = btn.dataset.nativePin;
+      if (ctx) void pinToNativeChat(ctx);
     });
   });
 
@@ -1807,6 +1912,11 @@ async function boot(): Promise<void> {
   if (window.location.search.includes('demo=1')) {
     snapshot = DEMO_SNAPSHOT;
     syncLocalChatPrefsFromSnapshot(snapshot);
+    if (window.location.search.includes('sidepane=1')) {
+      forceSidePanePreview = true;
+      canSendMessage = true;
+      canUpdateContext = true;
+    }
     if (window.location.search.includes('modelmenu=1')) {
       openPopover = 'model';
     }
@@ -1819,6 +1929,11 @@ async function boot(): Promise<void> {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  canSendMessage = Boolean(caps?.message);
+  canUpdateContext = Boolean(caps?.updateModelContext);
+  renderApp();
 
   window.setInterval(async () => {
     if (!snapshot || busyLabel || sendingChat || openPopover || chatDraft.trim() || taskFormOpen) return;
