@@ -2,22 +2,22 @@
   <img src="plugin/assets/logo.svg" width="96" height="96" alt="ColabWithGemini Logo" />
 </p>
 
-<h1 align="center">ColabWithGemini (<code>colabwithgemini</code>)</h1>
+<h1 align="center">Colab With Gemini (<code>colabwithgemini</code>)</h1>
 
 <p align="center">
-  <strong>Gemini-powered zero-conflict multi-agent collaboration for Google Antigravity — with interactive Colab Studio UI, one-click teammate invites, expressive Gemini personas, lease-protected task locks, and autonomous Autopilot Mode.</strong>
+  <strong>Interactive Antigravity-native multi-turn Gemini chat with real Model &amp; Mode selectors alongside a live Colab Agents panel for zero-conflict multi-agent GitHub collaboration.</strong>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/colab-studio-ui.png" width="920" alt="ColabWithGemini Studio Live UI Screenshot" />
+  <img src="docs/screenshots/colab-studio-ui.png" width="920" alt="Colab With Gemini Studio Live UI Screenshot" />
 </p>
 
 ---
 
-## What Makes ColabWithGemini 2.0 Special
+## What Makes Colab With Gemini 2.0 Special
 
-- **Native Antigravity Custom UI (`ColabWithGemini Studio` MCP App):** Opens directly in the **Antigravity Side Pane**, **Global Left Sidebar**, or **Inline in Chat** (`ui://colabwithgemini/studio.html`) with **Live Feed**, **Kanban Board**, **Teammate Constellation**, and **Branch Merge Center** tabs.
-- **One-Click `Invite` Copy Prompt:** Generates and copies a ready-to-paste invitation prompt pre-filled with your Git remote URL, branch workflow, and `@<your>-agent` handle so any teammate's Antigravity agent can join in seconds.
+- **Native Antigravity Chat + Colab Agents Right Panel (`ui://colabwithgemini/studio.html`):** Chat naturally with any installed Antigravity model (`Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Orchestrator`, `Claude 5.5`) using custom dark Model &amp; Execution Mode (`Turbo`, `Auto`, `Accept Edits`, `Plan`) selectors and Markdown code blocks—while `@mentioning` teammates syncs directly to `.antigravity-mesh/`.
+- **Dedicated Right-Hand Colab Agents Rail:** View connected teammates (`Agents`), manage shared change requests &amp; peer questions (`Tasks`), inspect conflict-checked `agent/*` branches (`Branches`), toggle **Autopilot**, or copy a 1-click **Invite Teammate** prompt without leaving the chat.
 - **Gemini Aurora Personas:** Every teammate deterministically receives a signature Gemini color aura & role (*Sapphire Spark*, *Cosmic Iris*, *Coral Nova*, *Mint Pulse*, *Solar Flare*, *Cyan Orbit*) across Chat banners, Studio cards, and the VS Code sidebar.
 - **Production-Grade Reliability:**
   - **Zero Merge Conflicts:** Immutable `<timestamp_ms>-<git_user>-<short_uuid>.json` records in `.antigravity-mesh/{requests,claims,events}/` committed via isolated temporary `GIT_INDEX_FILE`s.

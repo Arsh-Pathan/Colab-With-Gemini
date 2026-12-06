@@ -83,6 +83,36 @@ interface KanbanCard {
   created_at: string;
 }
 
+interface ModelEntry {
+  id: string;
+  name: string;
+  tier: string;
+  label: string;
+  group: string;
+}
+
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  model?: string;
+  model_label?: string;
+  mode?: string;
+  duration_seconds?: number;
+  is_error?: boolean;
+  mentions?: string[];
+  broadcast_to?: string | null;
+  timestamp_ms: number;
+  created_at: string;
+}
+
+interface ChatState {
+  conversation_id: string | null;
+  selected_model: string;
+  execution_mode: 'turbo' | 'auto' | 'accept-edits' | 'plan';
+  messages: ChatMessage[];
+}
+
 interface StudioSnapshot {
   workspace_root: string;
   workspace_name: string;
@@ -95,7 +125,7 @@ interface StudioSnapshot {
   current_branch: string;
   main_branch: string;
   recommended_branch: string;
-  active_tab: 'feed' | 'kanban' | 'roster' | 'branches';
+  active_tab: string;
   inline_mode?: boolean;
   toast?: string | null;
   counts: {
@@ -116,28 +146,49 @@ interface StudioSnapshot {
     completed: KanbanCard[];
   };
   feed: FeedItem[];
+  models?: ModelEntry[];
+  chat?: ChatState;
 }
+
+const EXECUTION_MODE_OPTIONS: Array<{
+  id: 'turbo' | 'auto' | 'accept-edits' | 'plan';
+  label: string;
+  desc: string;
+}> = [
+  { id: 'turbo', label: 'Turbo', desc: 'Fast execution with automatic command approval' },
+  { id: 'auto', label: 'Auto', desc: 'Balanced autonomous planning and execution' },
+  { id: 'accept-edits', label: 'Accept Edits', desc: 'Auto-approve file edits, confirm commands' },
+  { id: 'plan', label: 'Plan', desc: 'Design and verify plan before editing files' },
+];
 
 const app = new App({ name: 'Colab With Gemini', version: '2.0.0' }, {});
 
 let snapshot: StudioSnapshot | null = null;
-let currentTab: 'feed' | 'kanban' | 'roster' | 'branches' = 'feed';
-let feedFilter: 'all' | 'requests' | 'qa' | 'handoffs' = 'all';
-let composerMode: 'request' | 'question' = 'request';
-let composerDraft = '';
-let composerTarget = 'all';
-let composerPriority: 'normal' | 'high' | 'critical' | 'low' = 'normal';
+let rightPanelOpen = true;
+let rightTab: 'agents' | 'tasks' | 'branches' = 'agents';
+let selectedModel = 'gemini-4-hydrogen-high';
+let selectedExecMode: 'turbo' | 'auto' | 'accept-edits' | 'plan' = 'turbo';
+let openPopover: null | 'plus' | 'model' | 'mode' | 'mention' | 'slash' = null;
+let chatDraft = '';
+let sendingChat = false;
+let pendingUserMessage: string | null = null;
+
+// Right panel inline Change Request / Question drawer state
+let taskFormOpen = false;
+let taskFormKind: 'request' | 'question' = 'request';
+let taskFormTarget = 'all';
+let taskFormPriority: 'normal' | 'high' | 'critical' | 'low' = 'normal';
+let taskFormTitle = '';
+let taskFormDesc = '';
+
 let inviteModalOpen = false;
 let workspaceModalOpen = false;
 let inviteNoteDraft = '';
 let busyLabel: string | null = null;
-let canSendMessage = false;
-let canUpdateContext = false;
 let toastTimer: number | undefined;
 
-/* Crisp monochrome icons + authentic Google 4-color Gemini sparkle */
 const ICONS = {
-  gemini4Color: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  gemini4Color: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <defs>
       <linearGradient id="g4a" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#EA4335"/>
@@ -148,52 +199,39 @@ const ICONS = {
     </defs>
     <path d="M12 2C12 7.5 7.5 12 2 12C7.5 12 12 16.5 12 22C12 16.5 16.5 12 22 12C16.5 12 12 7.5 12 2Z" fill="url(#g4a)"/>
   </svg>`,
-  geminiColabMark: `<svg width="17" height="17" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+  colabBrandMark: (size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 256 256" fill="none" aria-hidden="true">
     <defs>
-      <linearGradient id="gc1" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#4285F4"/>
-        <stop offset="50%" stop-color="#8B5CF6"/>
-        <stop offset="100%" stop-color="#EC4899"/>
+      <linearGradient id="cbP-${size}" x1="36" y1="36" x2="174" y2="178" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#A8C7FA"/>
+        <stop offset="45%" stop-color="#4285F4"/>
+        <stop offset="100%" stop-color="#1D4ED8"/>
       </linearGradient>
-      <linearGradient id="gc2" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#38BDF8"/>
-        <stop offset="100%" stop-color="#34D399"/>
+      <linearGradient id="cbS-${size}" x1="128" y1="120" x2="220" y2="218" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#7DD3FC"/>
+        <stop offset="55%" stop-color="#38BDF8"/>
+        <stop offset="100%" stop-color="#2563EB"/>
       </linearGradient>
+      <mask id="cbMask-${size}">
+        <rect x="0" y="0" width="256" height="256" fill="white"/>
+        <path d="M174 108 C174 142 150 168 114 168 C150 168 174 194 174 228 C174 194 198 168 234 168 C198 168 174 142 174 108 Z" fill="black"/>
+      </mask>
     </defs>
-    <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#gc1)"/>
-    <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#gc2)"/>
+    <path d="M104 30 C104 75 75 106 28 106 C75 106 104 137 104 182 C104 137 133 106 180 106 C133 106 104 75 104 30 Z" fill="url(#cbP-${size})" mask="url(#cbMask-${size})"/>
+    <path d="M174 118 C174 146 156 168 126 168 C156 168 174 190 174 218 C174 190 192 168 222 168 C192 168 174 146 174 118 Z" fill="url(#cbS-${size})"/>
   </svg>`,
-  pixelBuddy: (active: boolean) => `<svg class="composer-buddy ${active ? 'active' : ''}" width="26" height="22" viewBox="0 0 13 11" shape-rendering="crispEdges" aria-hidden="true">
-    <rect x="4" y="0" width="5" height="1" fill="#facc15"/>
-    <rect x="4" y="1" width="1" height="1" fill="#facc15"/><rect x="6" y="1" width="1" height="1" fill="#facc15"/><rect x="8" y="1" width="1" height="1" fill="#facc15"/>
-    <rect x="3" y="2" width="7" height="6" fill="#38bdf8"/>
-    <rect x="2" y="3" width="1" height="4" fill="#0284c7"/>
-    <rect x="10" y="3" width="1" height="4" fill="#0284c7"/>
-    <rect x="4" y="4" width="2" height="2" fill="#0f172a"/>
-    <rect x="7" y="4" width="2" height="2" fill="#0f172a"/>
-    <rect x="4" y="4" width="1" height="1" fill="#ffffff"/>
-    <rect x="7" y="4" width="1" height="1" fill="#ffffff"/>
-    <rect x="5" y="7" width="3" height="1" fill="#e0f2fe"/>
-    <rect x="3" y="8" width="2" height="2" fill="#6366f1"/>
-    <rect x="8" y="8" width="2" height="2" fill="#6366f1"/>
-    <rect x="5" y="8" width="3" height="2" fill="#38bdf8"/>
-  </svg>`,
-  activity: `<svg class="icon" viewBox="0 0 16 16"><path d="M2 8h2.5l1.8-4.2L9.2 12l1.8-4H14"/></svg>`,
-  board: `<svg class="icon" viewBox="0 0 16 16"><rect x="2.2" y="2.5" width="3.5" height="11" rx="1"/><rect x="6.5" y="2.5" width="3.5" height="7.5" rx="1"/><rect x="10.8" y="2.5" width="3" height="9.2" rx="1"/></svg>`,
-  agents: `<svg class="icon" viewBox="0 0 16 16"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2 1.8-3.3 4-3.3s4 1.3 4 3.3"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M10.5 9.8c1.7.2 3.2 1.2 3.5 3.2"/></svg>`,
-  branch: `<svg class="icon" viewBox="0 0 16 16"><circle cx="4.5" cy="4" r="1.4"/><circle cx="4.5" cy="12" r="1.4"/><circle cx="11.5" cy="6" r="1.4"/><path d="M4.5 5.4v5.2M11.5 7.4c0 1.8-1.4 2.6-3.5 2.6H4.5"/></svg>`,
+  agents: `<svg class="icon" viewBox="0 0 16 16"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2 1.8-3.3 4-3.3s4 1.3 4 3.3"/><circle cx="11.4" cy="6.2" r="1.6"/><path d="M10.5 9.8c1.7.2 3.1 1.2 3.4 3.2"/></svg>`,
   invite: `<svg class="icon" viewBox="0 0 16 16"><path d="M6.5 7.5a2.3 2.3 0 1 0 0-4.6 2.3 2.3 0 0 0 0 4.6ZM2.2 13.4c0-2 1.9-3.5 4.3-3.5s4.3 1.5 4.3 3.5M12.5 5.5v4M10.5 7.5h4"/></svg>`,
   sync: `<svg class="icon" viewBox="0 0 16 16"><path d="M13.3 8a5.3 5.3 0 0 1-9.1 3.7M2.7 8a5.3 5.3 0 0 1 9.1-3.7M12 2.4v2.3H9.7M4 13.6v-2.3h2.3"/></svg>`,
   copy: `<svg class="icon" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.8c0-.7-.6-1.3-1.3-1.3H3.8c-.7 0-1.3.6-1.3 1.3v5.4c0 .7.6 1.3 1.3 1.3h1.7"/></svg>`,
-  file: `<svg class="icon" viewBox="0 0 16 16"><path d="M9.5 2.2H4.5A1.3 1.3 0 0 0 3.2 3.5v9a1.3 1.3 0 0 0 1.3 1.3h7a1.3 1.3 0 0 0 1.3-1.3V5.5L9.5 2.2Z"/><path d="M9.5 2.2v3.3h3.3"/></svg>`,
   shield: `<svg class="icon" viewBox="0 0 16 16"><path d="M8 2.2 3.2 4.2v3.6c0 3 2 5.2 4.8 6 2.8-.8 4.8-3 4.8-6V4.2L8 2.2Z"/><path d="M8 5.5v3M8 10.6h.01"/></svg>`,
   plus: `<svg class="icon" viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>`,
   arrowRight: `<svg class="icon" viewBox="0 0 16 16"><path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/></svg>`,
   play: `<svg class="icon" viewBox="0 0 16 16"><path d="M4.6 3.3 12.2 8l-7.6 4.7V3.3Z"/></svg>`,
-  pin: `<svg class="icon" viewBox="0 0 16 16"><path d="M9.5 2.5 13.5 6.5 12 8l-1.5-.5-3 3 .5 1.5L6.5 13.5 4.2 11.2 2 13.5M4.8 10.6 2.5 8.3 4 6.8l1.5.5 3-3L8 2.8 9.5 2.5"/></svg>`,
   close: `<svg class="icon" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
   folder: `<svg class="icon" viewBox="0 0 16 16"><path d="M2.2 4.2A1.2 1.2 0 0 1 3.4 3h2.9l1.3 1.4h5a1.2 1.2 0 0 1 1.2 1.2v6.2a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V4.2Z"/></svg>`,
   chevron: `<svg class="icon icon-xs" viewBox="0 0 16 16"><path d="M4.5 6.2 8 9.8l3.5-3.6"/></svg>`,
+  check: `<svg class="icon" viewBox="0 0 16 16"><path d="M3.2 8.4 6.5 11.7 13 4.8"/></svg>`,
+  share: `<svg class="icon" viewBox="0 0 16 16"><path d="M10.5 3.5 13.5 6.5 10.5 9.5"/><path d="M13.2 6.5H6.8A3.3 3.3 0 0 0 3.5 9.8v2.7"/></svg>`,
 };
 
 function esc(val: unknown): string {
@@ -202,6 +240,12 @@ function esc(val: unknown): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function normalizeRightTab(tab?: string): 'agents' | 'tasks' | 'branches' {
+  if (tab === 'tasks' || tab === 'kanban') return 'tasks';
+  if (tab === 'branches') return 'branches';
+  return 'agents';
 }
 
 function formatTime(ms: number, iso: string): string {
@@ -231,15 +275,101 @@ function renderAvatar(handle: string, persona?: Persona): string {
   </span>`;
 }
 
-function computeInviteText(s: StudioSnapshot, note = ''): string {
-  const base =
-    s.invite_prompt ||
-    `Join my Colab With Gemini multi-agent session on \`${s.workspace_name}\`!\n\n` +
-      `1. Clone or open \`${s.origin_url || s.workspace_name}\` and pull latest \`${s.main_branch}\`.\n` +
-      `2. Verify \`git config user.name\` is set, then run \`git checkout -B agent/<your_git_user>\`.\n` +
-      `3. Install & enable Colab With Gemini (\`agy plugin install ./plugin && agy plugin enable colabwithgemini\`).\n` +
-      `4. Open Colab Studio (\`open_colab_studio\`), sync \`.antigravity-mesh/\`, and greet \`@${s.agent_id}\`.`;
-  return note.trim() ? `${base}\n\nNote from @${s.agent_id}: ${note.trim()}` : base;
+function highlightMentions(text: string): string {
+  return esc(text).replace(/(^|\s)(@[a-zA-Z0-9_-]+)/g, '$1<span class="mention-tag">$2</span>');
+}
+
+function formatInlineMarkdown(raw: string): string {
+  let out = esc(raw);
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/(^|\s)(@[a-zA-Z0-9_-]+)/g, '$1<span class="mention-tag">$2</span>');
+  return out;
+}
+
+function renderMarkdown(md: string): string {
+  const chunks = String(md || '').split(/```([^\n]*)\n([\s\S]*?)```/g);
+  const parts: string[] = [];
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (i % 3 === 1) {
+      const lang = chunks[i].trim() || 'code';
+      const codeBody = chunks[i + 1] ?? '';
+      i += 1;
+      parts.push(`
+        <div class="md-code-block">
+          <div class="md-code-head">
+            <span>${esc(lang)}</span>
+            <button type="button" class="footer-icon-btn" data-copy-text="${esc(codeBody)}">${ICONS.copy}<span>Copy</span></button>
+          </div>
+          <pre class="md-code-pre">${esc(codeBody.replace(/\n$/, ''))}</pre>
+        </div>`);
+      continue;
+    }
+
+    const lines = chunks[i].split(/\r?\n/);
+    let listType: 'ul' | 'ol' | null = null;
+    let para: string[] = [];
+
+    const flushPara = () => {
+      if (para.length > 0) {
+        parts.push(`<p>${formatInlineMarkdown(para.join(' '))}</p>`);
+        para = [];
+      }
+    };
+    const closeList = () => {
+      if (listType) {
+        parts.push(`</${listType}>`);
+        listType = null;
+      }
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushPara();
+        closeList();
+        continue;
+      }
+      const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        flushPara();
+        closeList();
+        const lvl = hMatch[1].length;
+        parts.push(`<h${lvl}>${formatInlineMarkdown(hMatch[2])}</h${lvl}>`);
+        continue;
+      }
+      const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      if (ulMatch) {
+        flushPara();
+        if (listType !== 'ul') {
+          closeList();
+          listType = 'ul';
+          parts.push('<ul>');
+        }
+        parts.push(`<li>${formatInlineMarkdown(ulMatch[1])}</li>`);
+        continue;
+      }
+      const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+      if (olMatch) {
+        flushPara();
+        if (listType !== 'ol') {
+          closeList();
+          listType = 'ol';
+          parts.push('<ol>');
+        }
+        parts.push(`<li>${formatInlineMarkdown(olMatch[1])}</li>`);
+        continue;
+      }
+      closeList();
+      para.push(trimmed);
+    }
+    flushPara();
+    closeList();
+  }
+
+  return parts.join('') || `<p>${esc(md)}</p>`;
 }
 
 function showToast(msg: string): void {
@@ -253,19 +383,17 @@ function showToast(msg: string): void {
   }, 3200);
 }
 
-async function copyInviteToClipboard(note = ''): Promise<void> {
-  if (!snapshot) return;
-  const text = computeInviteText(snapshot, note);
-  let copiedLocal = false;
+async function copyTextSafe(text: string, toastLabel = 'Copied to clipboard'): Promise<void> {
+  let ok = false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
-      copiedLocal = true;
+      ok = true;
     }
   } catch {
     // Fallback below
   }
-  if (!copiedLocal) {
+  if (!ok) {
     try {
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -279,10 +407,35 @@ async function copyInviteToClipboard(note = ''): Promise<void> {
       // Ignore
     }
   }
+  showToast(toastLabel);
+}
+
+function computeInviteText(s: StudioSnapshot, note = ''): string {
+  const base =
+    s.invite_prompt ||
+    `Join my Colab With Gemini multi-agent session on \`${s.workspace_name}\`!\n\n` +
+      `1. Clone or open \`${s.origin_url || s.workspace_name}\` and pull latest \`${s.main_branch}\`.\n` +
+      `2. Verify \`git config user.name\` is set, then run \`git checkout -B agent/<your_git_user>\`.\n` +
+      `3. Install & enable Colab With Gemini (\`agy plugin install ./plugin && agy plugin enable colabwithgemini\`).\n` +
+      `4. Open Colab Studio (\`open_colab_studio\`), sync \`.antigravity-mesh/\`, and greet \`@${s.agent_id}\`.`;
+  return note.trim() ? `${base}\n\nNote from @${s.agent_id}: ${note.trim()}` : base;
+}
+
+async function copyInviteToClipboard(note = ''): Promise<void> {
+  if (!snapshot) return;
+  const text = computeInviteText(snapshot, note);
+  await copyTextSafe(text, 'Invite prompt copied to clipboard');
   if (!window.location.search.includes('demo=1')) {
     await invokeServerTool('colab_copy_invite', { note });
-  } else {
-    showToast('Invite prompt copied to clipboard');
+  }
+}
+
+function syncLocalChatPrefsFromSnapshot(sc: StudioSnapshot): void {
+  if (sc.chat?.selected_model && !openPopover) {
+    selectedModel = sc.chat.selected_model;
+  }
+  if (sc.chat?.execution_mode && !openPopover) {
+    selectedExecMode = sc.chat.execution_mode;
   }
 }
 
@@ -299,6 +452,7 @@ async function invokeServerTool(name: string, args: Record<string, unknown> = {}
     const sc = (res as { structuredContent?: StudioSnapshot })?.structuredContent;
     if (sc) {
       snapshot = sc;
+      syncLocalChatPrefsFromSnapshot(sc);
       if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));
     }
     renderApp();
@@ -309,34 +463,133 @@ async function invokeServerTool(name: string, args: Record<string, unknown> = {}
   }
 }
 
-async function dispatchToConversation(promptText: string): Promise<void> {
-  if (!canSendMessage) {
-    showToast('Open Colab Studio in a conversation Side Pane to run tasks in chat');
+async function sendChatTurn(rawText: string, explicitBroadcastTo?: string): Promise<void> {
+  if (!snapshot || sendingChat) return;
+  const message = rawText.trim();
+  if (!message) return;
+
+  if (message.toLowerCase() === '/new') {
+    chatDraft = '';
+    openPopover = null;
+    await startNewChat();
     return;
   }
+  if (message.toLowerCase() === '/invite') {
+    chatDraft = '';
+    openPopover = null;
+    inviteModalOpen = true;
+    renderApp();
+    void copyInviteToClipboard(inviteNoteDraft);
+    return;
+  }
+  if (message.toLowerCase() === '/sync') {
+    chatDraft = '';
+    openPopover = null;
+    void invokeServerTool('colab_sync_remote');
+    return;
+  }
+
+  chatDraft = '';
+  openPopover = null;
+  sendingChat = true;
+  pendingUserMessage = message;
+  renderApp();
+  scrollChatToBottom();
+
+  if (window.location.search.includes('demo=1')) {
+    window.setTimeout(() => {
+      if (!snapshot) return;
+      const models = snapshot.models || [];
+      const meta = models.find((m) => m.id === selectedModel);
+      const msgs = snapshot.chat?.messages || [];
+      msgs.push(
+        {
+          id: `u-${Date.now()}`,
+          role: 'user',
+          content: message,
+          model: selectedModel,
+          mode: selectedExecMode,
+          timestamp_ms: Date.now(),
+          created_at: '',
+        },
+        {
+          id: `a-${Date.now() + 1}`,
+          role: 'assistant',
+          content: `Handled in demo preview using **${meta?.label || selectedModel}** (${selectedExecMode} mode).\n\nWhen connected inside Google Antigravity, your prompt runs directly through the selected Antigravity model and keeps any mentioned \`@teammate-agent\` synced over \`.antigravity-mesh/\`.`,
+          model: selectedModel,
+          model_label: meta?.label || selectedModel,
+          mode: selectedExecMode,
+          duration_seconds: 1.4,
+          timestamp_ms: Date.now() + 1,
+          created_at: '',
+        },
+      );
+      snapshot.chat = {
+        conversation_id: 'demo-conv-1',
+        selected_model: selectedModel,
+        execution_mode: selectedExecMode,
+        messages: msgs,
+      };
+      sendingChat = false;
+      pendingUserMessage = null;
+      renderApp();
+      scrollChatToBottom();
+    }, 550);
+    return;
+  }
+
   try {
-    await app.sendMessage({
-      role: 'user',
-      content: [{ type: 'text', text: promptText }],
+    const res = await app.callServerTool({
+      name: 'colab_chat_send',
+      arguments: {
+        workspace: snapshot.workspace_root,
+        message,
+        model: selectedModel,
+        execution_mode: selectedExecMode,
+        ...(explicitBroadcastTo ? { broadcast_to: explicitBroadcastTo } : {}),
+      },
     });
-    showToast('Sent to active conversation');
+    sendingChat = false;
+    pendingUserMessage = null;
+    const sc = (res as { structuredContent?: StudioSnapshot })?.structuredContent;
+    if (sc) {
+      snapshot = sc;
+      syncLocalChatPrefsFromSnapshot(sc);
+      if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));
+    }
+    renderApp();
+    scrollChatToBottom();
   } catch (err) {
-    showToast(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    sendingChat = false;
+    pendingUserMessage = null;
+    showToast(`Chat failed: ${err instanceof Error ? err.message : String(err)}`);
+    renderApp();
   }
 }
 
-async function attachItemContext(summaryText: string): Promise<void> {
-  if (!canUpdateContext) {
-    showToast('Context pin requires an active conversation');
+async function startNewChat(): Promise<void> {
+  if (!snapshot) return;
+  openPopover = null;
+  if (window.location.search.includes('demo=1')) {
+    snapshot.chat = {
+      conversation_id: null,
+      selected_model: selectedModel,
+      execution_mode: selectedExecMode,
+      messages: [],
+    };
+    renderApp();
     return;
   }
-  try {
-    await app.updateModelContext({
-      content: [{ type: 'text', text: summaryText }],
-    });
-    showToast('Pinned to your next prompt');
-  } catch (err) {
-    showToast(`Attach failed: ${err instanceof Error ? err.message : String(err)}`);
+  await invokeServerTool('colab_new_chat', {
+    model: selectedModel,
+    execution_mode: selectedExecMode,
+  });
+}
+
+function scrollChatToBottom(): void {
+  const scroller = document.getElementById('chatScroller');
+  if (scroller) {
+    scroller.scrollTop = scroller.scrollHeight;
   }
 }
 
@@ -357,223 +610,411 @@ async function openFileInSidePane(relFile: string): Promise<void> {
   }
 }
 
-function renderActivityStream(s: StudioSnapshot): string {
-  const filtered = s.feed
-    .filter((item) => {
-      if (feedFilter === 'all') return true;
-      if (feedFilter === 'requests')
-        return item.kind === 'request' || item.type === 'TASK_CLAIMED' || item.type === 'TASK_COMPLETED';
-      if (feedFilter === 'qa') return item.type === 'AGENT_QUESTION' || item.type === 'AGENT_ANSWER';
-      if (feedFilter === 'handoffs') return item.type === 'CODE_HANDOFF' || item.type === 'TASK_COMPLETED';
-      return true;
-    })
-    .slice()
-    .reverse();
+function renderChatArea(s: StudioSnapshot): string {
+  const msgs = s.chat?.messages || [];
+  const models = s.models || [];
+  const activeModelMeta = models.find((m) => m.id === selectedModel);
 
-  const filterBar = `
-    <div class="stream-toolbar">
-      <div class="seg-group">
-        ${(
-          [
-            ['all', 'All'],
-            ['requests', 'Requests'],
-            ['qa', 'Questions'],
-            ['handoffs', 'Handoffs'],
-          ] as const
-        )
-          .map(
-            ([key, label]) =>
-              `<button class="seg-btn ${feedFilter === key ? 'active' : ''}" data-feed-filter="${key}">${label}</button>`,
-          )
-          .join('')}
-      </div>
-      <span class="spacer"></span>
-      <span class="muted-xs">${filtered.length} updates</span>
-    </div>`;
+  const cardsHtml = `
+    ${s.autopilot.last_error ? `<div class="error-strip">${esc(s.autopilot.last_error)}</div>` : ''}
+    ${
+      workspaceModalOpen
+        ? `<section class="code-card">
+            <div class="code-card-head">
+              <span>workspace · ${esc(s.workspace_root)}</span>
+              <button type="button" class="icon-mini" id="closeWsBtn" title="Close">${ICONS.close}</button>
+            </div>
+            <div class="code-card-body">
+              ${
+                s.recent_workspaces && s.recent_workspaces.length > 0
+                  ? `<div class="ws-list">${s.recent_workspaces
+                      .map(
+                        (w) =>
+                          `<button type="button" class="mini-pill-btn ${w === s.workspace_root ? 'active' : ''}" data-switch-ws="${esc(w)}">${ICONS.folder}<span>${esc(w.split(/[\\/]/).filter(Boolean).pop() || w)}</span></button>`,
+                      )
+                      .join('')}</div>`
+                  : ''
+              }
+              <form id="wsForm" style="display:flex;gap:6px;margin-top:4px">
+                <input type="text" class="inline-input" id="wsPathInput" value="${esc(s.workspace_root)}" placeholder="Path to git repository..." />
+                <button type="submit" class="mini-pill-btn">Switch</button>
+              </form>
+            </div>
+          </section>`
+        : ''
+    }
+    ${
+      inviteModalOpen
+        ? `<section class="code-card">
+            <div class="code-card-head">
+              <span>invite teammate · ${esc(s.workspace_name)}</span>
+              <div style="display:flex;align-items:center;gap:4px">
+                <button type="button" class="icon-mini" id="copyInviteConfirmBtn" title="Copy Invite Prompt">${ICONS.copy}</button>
+                <button type="button" class="icon-mini" id="closeInviteBtn" title="Close">${ICONS.close}</button>
+              </div>
+            </div>
+            <div class="code-card-body">
+              <input
+                type="text"
+                class="inline-input"
+                id="inviteNoteInput"
+                value="${esc(inviteNoteDraft)}"
+                placeholder="Optional note or task focus for your teammate..."
+              />
+              <pre class="invite-pre" id="invitePreviewBox">${esc(computeInviteText(s, inviteNoteDraft))}</pre>
+            </div>
+          </section>`
+        : ''
+    }`;
 
-  if (filtered.length === 0) {
-    return (
-      filterBar +
-      `<div class="empty-block">
-        <div class="empty-title">Your mesh conversation is quiet</div>
-        <div class="empty-sub">Type a change request or <code>@agent</code> question in the bar below to start collaborating across machines.</div>
-      </div>`
-    );
+  if (msgs.length === 0 && !pendingUserMessage) {
+    return `${cardsHtml}
+      <div class="chat-empty-hero">
+        ${ICONS.colabBrandMark(46)}
+        <h1 class="hero-title">Colab With Gemini</h1>
+        <div class="hero-sub">
+          Connected as <strong>@${esc(s.agent_id)}</strong> on <code>${esc(s.current_branch)}</code> · ${s.counts.teammates} teammate${s.counts.teammates === 1 ? '' : 's'} · ${s.counts.open_requests} open task${s.counts.open_requests === 1 ? '' : 's'}
+        </div>
+        <div class="hero-prompts">
+          <button type="button" class="prompt-chip" data-quick-prompt="Summarize recent teammate activity in .antigravity-mesh/ and suggest what I should work on next.">Summarize teammate activity</button>
+          <button type="button" class="prompt-chip" data-quick-prompt="Review all open change requests and propose an execution plan on my branch.">Review open requests</button>
+          <button type="button" class="prompt-chip" data-quick-prompt="Inspect the repository structure and run the existing test suite.">Inspect repo & run tests</button>
+        </div>
+      </div>`;
   }
 
-  const turns = filtered
-    .map((item) => {
-      const isSelfTarget = item.to === s.agent_id;
-      const runPrompt =
-        item.type === 'AGENT_QUESTION'
-          ? `Answer peer question ${item.id} from @${item.agent_id}: "${item.message}" and emit an AGENT_ANSWER mesh-event.`
-          : `Claim and implement request ${item.id} ("${item.title || item.summary}") on branch ${s.recommended_branch}, run tests, and emit TASK_COMPLETED.`;
-      const attachText = `[Colab With Gemini ${item.type} ${item.id}] @${item.agent_id} -> @${item.to}: ${item.title ? item.title + ' — ' : ''}${item.message}`;
-
-      const filesPill =
-        item.files_changed && item.files_changed.length > 0
-          ? `<div class="diff-summary-bar">
-              <div class="diff-summary-left">
-                <span class="diff-count">${item.files_changed.length} file${item.files_changed.length === 1 ? '' : 's'} changed</span>
-                <span class="diff-files-inline">${item.files_changed
-                  .slice(0, 3)
-                  .map((f) => `<button class="inline-file-link" data-open-file="${esc(f)}"><code>${esc(f)}</code></button>`)
-                  .join(' ')}</span>
-              </div>
-              <button class="review-pill-btn" data-open-file="${esc(item.files_changed[0])}">
-                ${ICONS.file}<span>Review</span>
-              </button>
-            </div>`
-          : '';
-
-      return `
-      <article class="turn-item">
-        <div class="turn-head">
-          <div class="actor-line">
-            ${renderAvatar(item.agent_id, item.persona)}
-            <span class="actor-name">@${esc(item.agent_id)}</span>
-            <span class="actor-arrow">→</span>
-            <span class="actor-target ${isSelfTarget ? 'mention-me' : ''}">@${esc(item.to || 'all')}</span>
-            ${item.branch ? `<code class="branch-inline">${esc(item.branch)}</code>` : ''}
+  const turnsHtml = msgs
+    .map((m) => {
+      if (m.role === 'user') {
+        return `<div class="msg-user-row">
+          <div class="msg-user-bubble">${highlightMentions(m.content)}</div>
+          <div class="msg-user-meta">
+            <span>@${esc(s.agent_id)}</span>
+            ${m.broadcast_to ? `<span class="tiny-badge ok">sent to @${esc(m.broadcast_to)}</span>` : ''}
+            <span>${esc(formatTime(m.timestamp_ms, m.created_at))}</span>
           </div>
-          <span class="kind-pill kind-${esc(item.type)}">${esc(item.type.replace(/_/g, ' '))}</span>
+        </div>`;
+      }
+      const modelLabel = m.model_label || m.model || 'Gemini';
+      return `<div class="msg-assistant-row">
+        <div class="msg-assistant-head">
+          ${ICONS.colabBrandMark(16)}
+          <span>${esc(modelLabel)}</span>
+          ${m.duration_seconds ? `<span class="muted-xs">${m.duration_seconds}s</span>` : ''}
         </div>
-
-        ${item.title ? `<h3 class="turn-title">${esc(item.title)}</h3>` : ''}
-        <div class="turn-body">${esc(item.message || item.summary)}</div>
-        ${filesPill}
-
-        <div class="turn-footer">
-          <div class="turn-actions">
-            ${
-              canSendMessage && (item.status === 'open' || (item.type === 'AGENT_QUESTION' && !item.answered))
-                ? `<button class="footer-icon-btn" data-dispatch="${esc(runPrompt)}" title="Run in chat">${ICONS.play}<span>Run</span></button>`
-                : ''
-            }
-            ${
-              canUpdateContext
-                ? `<button class="footer-icon-btn" data-attach="${esc(attachText)}" title="Pin to next prompt">${ICONS.pin}<span>Attach</span></button>`
-                : ''
-            }
-            <button class="footer-icon-btn" data-reply-to="${esc(item.agent_id)}" title="Reply to @${esc(item.agent_id)}">${ICONS.invite}<span>Reply</span></button>
-            <span class="muted-xs">${esc(formatTime(item.timestamp_ms, item.created_at))}</span>
-          </div>
-          <div class="turn-meta-pills">
-            ${item.priority ? `<span class="tiny-badge prio-${esc(item.priority)}">${esc(item.priority)}</span>` : ''}
-            ${item.status ? `<span class="tiny-badge ${item.status === 'completed' ? 'ok' : ''}">${esc(item.status)}${item.claimed_by ? ` · @${esc(item.claimed_by)}` : ''}</span>` : ''}
-            ${item.type === 'AGENT_QUESTION' ? `<span class="tiny-badge ${item.answered ? 'ok' : 'warn'}">${item.answered ? 'answered' : 'awaiting reply'}</span>` : ''}
-          </div>
+        <div class="msg-assistant-body ${m.is_error ? 'error-text' : ''}">
+          ${renderMarkdown(m.content)}
         </div>
-      </article>`;
+        <div class="msg-footer">
+          <button type="button" class="footer-icon-btn" data-copy-text="${esc(m.content)}" title="Copy response">${ICONS.copy}<span>Copy</span></button>
+          <button type="button" class="footer-icon-btn" data-share-mesh="${esc(m.content.slice(0, 1200))}" title="Broadcast summary to teammates">${ICONS.share}<span>Share to Mesh</span></button>
+        </div>
+      </div>`;
     })
     .join('');
 
-  return `${filterBar}<div class="turn-stream">${turns}</div>`;
+  const pendingHtml = pendingUserMessage
+    ? `<div class="msg-user-row">
+        <div class="msg-user-bubble">${highlightMentions(pendingUserMessage)}</div>
+      </div>
+      <div class="thinking-row">
+        <span class="pulse-spark">${ICONS.gemini4Color}</span>
+        <span>Thinking with ${esc(activeModelMeta?.label || selectedModel)}...</span>
+      </div>`
+    : '';
+
+  return `${cardsHtml}<div class="chat-thread">${turnsHtml}${pendingHtml}</div>`;
 }
 
-function renderBoardSection(s: StudioSnapshot): string {
-  const renderCol = (title: string, items: KanbanCard[], colKind: string) => `
-    <div class="board-col">
-      <div class="board-col-head">
-        <span>${esc(title)}</span>
-        <span class="count-num">${items.length}</span>
-      </div>
-      <div class="board-col-list">
-        ${
-          items.length === 0
-            ? `<div class="board-empty">No items</div>`
-            : items
-                .map((c) => {
-                  const dispatchPrompt = `Claim and implement request ${c.id} ("${c.title}: ${c.description || ''}") on branch ${s.recommended_branch}.`;
-                  return `
-                  <div class="board-card">
-                    <div class="board-card-top">
-                      <span class="tiny-badge prio-${esc(c.priority)}">${esc(c.priority)}</span>
-                      <span class="muted-xs">@${esc(c.claimed_by || c.author || 'team')}</span>
-                    </div>
-                    <div class="board-card-title">${esc(c.title)}</div>
-                    ${c.description && c.description !== c.title ? `<div class="board-card-desc">${esc(c.description.slice(0, 120))}</div>` : ''}
-                    ${
-                      colKind === 'open' && canSendMessage
-                        ? `<button class="review-pill-btn full-w" style="margin-top:8px" data-dispatch="${esc(dispatchPrompt)}">${ICONS.play}<span>Claim & Run</span></button>`
-                        : ''
-                    }
-                  </div>`;
-                })
-                .join('')
-        }
-      </div>
-    </div>`;
+function renderCustomPopovers(s: StudioSnapshot): string {
+  if (!openPopover) return '';
 
-  return `<div class="board-grid">
-    ${renderCol('Open', s.kanban.open, 'open')}
-    ${renderCol('In Progress', s.kanban.claimed, 'claimed')}
-    ${renderCol('Completed', s.kanban.completed, 'completed')}
+  if (openPopover === 'mention') {
+    const targets = [
+      ...s.roster.map((r) => ({
+        handle: r.agent_id,
+        subtitle: `${r.persona.title} · ${r.branch}`,
+      })),
+      { handle: 'all', subtitle: 'Broadcast to all active teammates' },
+    ];
+    return `<div class="dark-popover wide-popover" data-popover-box>
+      <div class="pop-group-label">Mention Teammate Agent</div>
+      ${targets
+        .map(
+          (t) => `<button type="button" class="pop-item" data-insert-mention="${esc(t.handle)}">
+            <span class="pop-item-main">
+              <span class="pop-item-title">@${esc(t.handle)}</span>
+              <span class="pop-item-sub">${esc(t.subtitle)}</span>
+            </span>
+          </button>`,
+        )
+        .join('')}
+    </div>`;
+  }
+
+  if (openPopover === 'slash') {
+    const cmds = [
+      { id: 'new', title: '/new', sub: 'Start a fresh chat thread' },
+      { id: 'request', title: '/request', sub: 'Create a Change Request in the Colab panel' },
+      { id: 'question', title: '/question', sub: 'Ask a peer @agent a mesh question' },
+      { id: 'invite', title: '/invite', sub: 'Copy teammate invite prompt to clipboard' },
+      { id: 'sync', title: '/sync', sub: 'Sync .antigravity-mesh/ with GitHub' },
+    ];
+    return `<div class="dark-popover wide-popover" data-popover-box>
+      <div class="pop-group-label">Actions</div>
+      ${cmds
+        .map(
+          (c) => `<button type="button" class="pop-item" data-slash-action="${c.id}">
+            <span class="pop-item-main">
+              <span class="pop-item-title"><code>${c.title}</code></span>
+              <span class="pop-item-sub">${c.sub}</span>
+            </span>
+          </button>`,
+        )
+        .join('')}
+    </div>`;
+  }
+
+  return '';
+}
+
+function renderModelPopover(models: ModelEntry[]): string {
+  if (openPopover !== 'model') return '';
+  const groups = new Map<string, ModelEntry[]>();
+  for (const m of models) {
+    const grp = m.group || 'Models';
+    if (!groups.has(grp)) groups.set(grp, []);
+    groups.get(grp)!.push(m);
+  }
+  const htmlParts: string[] = [];
+  for (const [grp, items] of groups.entries()) {
+    htmlParts.push(`<div class="pop-group-label">${esc(grp)}</div>`);
+    for (const m of items) {
+      const isSel = m.id === selectedModel;
+      htmlParts.push(`
+        <button type="button" class="pop-item ${isSel ? 'selected' : ''}" data-pick-model="${esc(m.id)}">
+          <span class="pop-item-main">
+            <span class="pop-item-title">${esc(m.name)}</span>
+          </span>
+          <span style="display:flex;align-items:center;gap:6px">
+            ${m.tier ? `<span class="tier-tag">${esc(m.tier)}</span>` : ''}
+            ${isSel ? ICONS.check : ''}
+          </span>
+        </button>`);
+    }
+  }
+  return `<div class="dark-popover" data-popover-box>${htmlParts.join('')}</div>`;
+}
+
+function renderModePopover(): string {
+  if (openPopover !== 'mode') return '';
+  return `<div class="dark-popover align-right" data-popover-box>
+    <div class="pop-group-label">Conversation Mode</div>
+    ${EXECUTION_MODE_OPTIONS.map(
+      (opt) => `<button type="button" class="pop-item ${selectedExecMode === opt.id ? 'selected' : ''}" data-pick-mode="${opt.id}">
+        <span class="pop-item-main">
+          <span class="pop-item-title">${esc(opt.label)}</span>
+          <span class="pop-item-sub">${esc(opt.desc)}</span>
+        </span>
+        ${selectedExecMode === opt.id ? ICONS.check : ''}
+      </button>`,
+    ).join('')}
   </div>`;
 }
 
-function renderAgentsSection(s: StudioSnapshot): string {
-  return `<div class="list-stack">
-    ${s.roster
-      .map(
-        (m) => `
-      <div class="surface-row">
-        <div class="row-left">
+function renderPlusPopover(): string {
+  if (openPopover !== 'plus') return '';
+  return `<div class="dark-popover" data-popover-box>
+    <div class="pop-group-label">Workspace & Collaboration</div>
+    <button type="button" class="pop-item" data-slash-action="new">
+      <span class="pop-item-main"><span class="pop-item-title">New Chat</span><span class="pop-item-sub">Clear thread & start fresh</span></span>
+    </button>
+    <button type="button" class="pop-item" data-slash-action="request">
+      <span class="pop-item-main"><span class="pop-item-title">Create Change Request</span><span class="pop-item-sub">Post task to .antigravity-mesh/</span></span>
+    </button>
+    <button type="button" class="pop-item" data-slash-action="question">
+      <span class="pop-item-main"><span class="pop-item-title">Ask Peer Agent</span><span class="pop-item-sub">Send AGENT_QUESTION to a teammate</span></span>
+    </button>
+    <button type="button" class="pop-item" data-slash-action="invite">
+      <span class="pop-item-main"><span class="pop-item-title">Invite Teammate</span><span class="pop-item-sub">Copy onboarding prompt</span></span>
+    </button>
+    <button type="button" class="pop-item" data-slash-action="workspace">
+      <span class="pop-item-main"><span class="pop-item-title">Switch Workspace</span><span class="pop-item-sub">Change active git repository</span></span>
+    </button>
+  </div>`;
+}
+
+function renderRightAgentsTab(s: StudioSnapshot): string {
+  const rosterHtml = s.roster
+    .map(
+      (m) => `<div class="agent-card">
+        <div class="agent-card-top">
           ${renderAvatar(m.agent_id, m.persona)}
-          <div class="row-info">
-            <div class="row-title">
-              <span class="actor-name">@${esc(m.agent_id)}</span>
+          <div class="agent-meta">
+            <div class="agent-handle-row">
+              <span class="agent-handle-name">@${esc(m.agent_id)}</span>
               ${m.is_self ? '<span class="tiny-badge">you</span>' : ''}
               <span class="live-dot ${esc(m.presence)}" title="${esc(m.presence)}"></span>
             </div>
-            <div class="muted-xs">
-              ${esc(m.persona.title)} · <code>${esc(m.branch)}</code> · ${m.claimed_count} active · ${m.completed_count} done
-            </div>
+            <div class="agent-sub">${esc(m.persona.title)} · <code>${esc(m.branch)}</code> · ${m.claimed_count} active · ${m.completed_count} done</div>
           </div>
         </div>
-        <div class="row-actions">
-          <button class="review-pill-btn" data-reply-to="${esc(m.agent_id)}">Ask</button>
-          <button class="review-pill-btn" data-assign-to="${esc(m.agent_id)}">Assign</button>
+        <div class="agent-actions">
+          <button type="button" class="mini-pill-btn grow" data-mention-agent="${esc(m.agent_id)}">@Mention in Chat</button>
+          <button type="button" class="mini-pill-btn" data-open-assign="${esc(m.agent_id)}">Assign</button>
         </div>
       </div>`,
-      )
-      .join('')}
-  </div>`;
+    )
+    .join('');
+
+  const recentFeed = s.feed.slice(-5).reverse();
+  const activityHtml =
+    recentFeed.length === 0
+      ? `<div class="muted-xs" style="padding:8px 4px">No mesh activity yet.</div>`
+      : recentFeed
+          .map((item) => {
+            const firstFile = item.files_changed && item.files_changed[0];
+            return `<div class="mesh-mini-item">
+              <div class="mesh-mini-head">
+                <span><strong>@${esc(item.agent_id)}</strong> → @${esc(item.to || 'all')}</span>
+                <span>${esc(formatTime(item.timestamp_ms, item.created_at))}</span>
+              </div>
+              <div class="mesh-mini-msg">${esc(item.title || item.message || item.summary)}</div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                <span class="tiny-badge">${esc(item.type.replace(/_/g, ' '))}</span>
+                <div style="display:flex;gap:4px">
+                  ${firstFile ? `<button type="button" class="mini-pill-btn" data-open-file="${esc(firstFile)}">File</button>` : ''}
+                  <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Review mesh update ${item.id} from @${item.agent_id}: "${item.title || item.message || item.summary}"`)}">Chat</button>
+                </div>
+              </div>
+            </div>`;
+          })
+          .join('');
+
+  return `
+    <div class="panel-section-label">
+      <span>Connected Teammates</span>
+      <span>${s.roster.length}</span>
+    </div>
+    ${rosterHtml}
+    <div class="panel-section-label" style="margin-top:6px">
+      <span>Recent Mesh Feed</span>
+      <span>${s.feed.length}</span>
+    </div>
+    ${activityHtml}
+  `;
 }
 
-function renderBranchesSection(s: StudioSnapshot): string {
-  if (!s.branches || s.branches.length === 0) {
-    return `<div class="empty-block">
-      <div class="empty-title">No isolated agent branches</div>
-      <div class="empty-sub">Agents commit edits onto <code>agent/&lt;git_user&gt;</code> branches so <code>${esc(s.main_branch)}</code> never hits merge conflicts.</div>
-    </div>`;
-  }
-  return `<div class="list-stack">
-    ${s.branches
-      .map(
-        (b) => `
-      <div class="surface-row">
-        <div class="row-left">
-          ${renderAvatar(b.owner, b.persona)}
-          <div class="row-info">
-            <div class="row-title">
-              <code>${esc(b.branch)}</code>
-              ${b.completed ? '<span class="tiny-badge ok">completed</span>' : ''}
-              ${b.clean_merge ? '<span class="tiny-badge ok">clean merge</span>' : '<span class="tiny-badge err">conflict</span>'}
-            </div>
-            <div class="muted-xs">
-              +${b.ahead} ahead / -${b.behind} behind <code>${esc(s.main_branch)}</code>
-              ${!b.clean_merge && b.conflicts.length ? ` · ${esc(b.conflicts.join(', '))}` : ''}
-            </div>
-          </div>
+function renderRightTasksTab(s: StudioSnapshot): string {
+  const inlineFormHtml = taskFormOpen
+    ? `<form class="panel-inline-form" id="panelTaskForm">
+        <div class="chip-row">
+          <button type="button" class="chip-pick ${taskFormKind === 'request' ? 'active' : ''}" data-task-kind="request">Change Request</button>
+          <button type="button" class="chip-pick ${taskFormKind === 'question' ? 'active' : ''}" data-task-kind="question">Peer Question</button>
         </div>
-        <button class="review-pill-btn" data-merge-branch="${esc(b.branch)}" ${!b.clean_merge || b.ahead === 0 ? 'disabled' : ''}>
-          Merge → ${esc(s.main_branch)}
-        </button>
-      </div>`,
+        <input type="text" class="inline-input" id="taskTitleInp" value="${esc(taskFormTitle)}" placeholder="${taskFormKind === 'request' ? 'Request title...' : 'Question summary...'}" />
+        <input type="text" class="inline-input" id="taskDescInp" value="${esc(taskFormDesc)}" placeholder="Details (optional)..." />
+        <div class="panel-section-label" style="padding:0">Target Agent</div>
+        <div class="chip-row">
+          <button type="button" class="chip-pick ${taskFormTarget === 'all' ? 'active' : ''}" data-task-target="all">@all</button>
+          ${s.roster
+            .map(
+              (r) => `<button type="button" class="chip-pick ${taskFormTarget === r.agent_id ? 'active' : ''}" data-task-target="${esc(r.agent_id)}">@${esc(r.git_user)}</button>`,
+            )
+            .join('')}
+        </div>
+        ${
+          taskFormKind === 'request'
+            ? `<div class="chip-row">
+                ${(['normal', 'high', 'critical'] as const)
+                  .map(
+                    (p) => `<button type="button" class="chip-pick ${taskFormPriority === p ? 'active' : ''}" data-task-prio="${p}">${p}</button>`,
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+        <div style="display:flex;gap:6px">
+          <button type="submit" class="mini-pill-btn grow active">Post to Mesh</button>
+          <button type="button" class="mini-pill-btn" id="cancelTaskFormBtn">Cancel</button>
+        </div>
+      </form>`
+    : '';
+
+  const renderTaskCard = (c: KanbanCard, statusLabel: string) => {
+    const prompt = `Claim and implement request ${c.id} ("${c.title}: ${c.description || ''}") on branch ${s.recommended_branch}, run tests, and emit TASK_COMPLETED.`;
+    return `<div class="mesh-mini-item">
+      <div class="mesh-mini-head">
+        <span class="tiny-badge prio-${esc(c.priority)}">${esc(c.priority)}</span>
+        <span>@${esc(c.claimed_by || c.author || 'team')}</span>
+      </div>
+      <div style="font-size:12.5px;font-weight:600;color:var(--ag-fg)">${esc(c.title)}</div>
+      ${c.description && c.description !== c.title ? `<div class="mesh-mini-msg">${esc(c.description)}</div>` : ''}
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px">
+        <span class="tiny-badge ${statusLabel === 'Completed' ? 'ok' : ''}">${esc(statusLabel)}</span>
+        ${
+          statusLabel === 'Open'
+            ? `<button type="button" class="mini-pill-btn" data-run-in-chat="${esc(prompt)}">${ICONS.play}<span>Run in Chat</span></button>`
+            : ''
+        }
+      </div>
+    </div>`;
+  };
+
+  const openQuestions = s.feed.filter((f) => f.type === 'AGENT_QUESTION' && !f.answered);
+
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <span class="panel-section-label">Shared Queue</span>
+      <button type="button" class="mini-pill-btn" id="toggleTaskFormBtn">${ICONS.plus}<span>New Task</span></button>
+    </div>
+    ${inlineFormHtml}
+    ${openQuestions.length > 0 ? `<div class="panel-section-label">Peer Questions (${openQuestions.length})</div>` : ''}
+    ${openQuestions
+      .map(
+        (q) => `<div class="mesh-mini-item">
+          <div class="mesh-mini-head"><span>@${esc(q.agent_id)} → @${esc(q.to)}</span><span class="tiny-badge warn">question</span></div>
+          <div class="mesh-mini-msg">${esc(q.message || q.summary)}</div>
+          <button type="button" class="mini-pill-btn" data-run-in-chat="${esc(`Answer peer question ${q.id} from @${q.agent_id}: "${q.message}" and emit an AGENT_ANSWER mesh-event.`)}">Answer in Chat</button>
+        </div>`,
       )
       .join('')}
-  </div>`;
+    <div class="panel-section-label">Open (${s.kanban.open.length})</div>
+    ${s.kanban.open.length === 0 ? `<div class="muted-xs">No open requests</div>` : s.kanban.open.map((c) => renderTaskCard(c, 'Open')).join('')}
+    <div class="panel-section-label">In Progress (${s.kanban.claimed.length})</div>
+    ${s.kanban.claimed.length === 0 ? `<div class="muted-xs">None in progress</div>` : s.kanban.claimed.map((c) => renderTaskCard(c, 'In Progress')).join('')}
+    ${s.kanban.completed.length > 0 ? `<div class="panel-section-label">Completed (${s.kanban.completed.length})</div>${s.kanban.completed.slice(-4).reverse().map((c) => renderTaskCard(c, 'Completed')).join('')}` : ''}
+  `;
+}
+
+function renderRightBranchesTab(s: StudioSnapshot): string {
+  if (!s.branches || s.branches.length === 0) {
+    return `<div class="muted-xs" style="padding:20px 8px;text-align:center">
+      No active <code>agent/*</code> branches yet. Agents isolate edits on <code>agent/&lt;user&gt;</code> so <code>${esc(s.main_branch)}</code> stays clean.
+    </div>`;
+  }
+  return `
+    <div class="panel-section-label">Isolated Agent Branches</div>
+    ${s.branches
+      .map(
+        (b) => `<div class="agent-card">
+          <div class="agent-card-top">
+            ${renderAvatar(b.owner, b.persona)}
+            <div class="agent-meta">
+              <div class="agent-handle-row"><code>${esc(b.branch)}</code></div>
+              <div class="agent-sub">+${b.ahead} ahead / -${b.behind} behind ${esc(s.main_branch)}</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            ${b.clean_merge ? '<span class="tiny-badge ok">clean merge</span>' : '<span class="tiny-badge err">conflict</span>'}
+            <button type="button" class="mini-pill-btn" data-merge-branch="${esc(b.branch)}" ${!b.clean_merge || b.ahead === 0 ? 'disabled' : ''}>
+              Merge → ${esc(s.main_branch)}
+            </button>
+          </div>
+        </div>`,
+      )
+      .join('')}
+  `;
 }
 
 function renderApp(): void {
@@ -581,178 +1022,117 @@ function renderApp(): void {
   if (!root) return;
 
   if (!snapshot) {
-    root.innerHTML = `<div class="empty-block"><div class="muted-xs">Connecting to Colab With Gemini...</div></div>`;
+    root.innerHTML = `<div class="chat-empty-hero"><div class="muted-xs">Connecting to Colab With Gemini...</div></div>`;
     return;
   }
 
   const s = snapshot;
   const ap = s.autopilot;
   const isAutopilotOn = Boolean(ap.enabled);
-  const bodyHtml =
-    currentTab === 'feed'
-      ? renderActivityStream(s)
-      : currentTab === 'kanban'
-        ? renderBoardSection(s)
-        : currentTab === 'roster'
-          ? renderAgentsSection(s)
-          : renderBranchesSection(s);
+  const models = s.models && s.models.length > 0 ? s.models : [{ id: selectedModel, name: selectedModel, tier: '', label: selectedModel, group: 'Models' }];
+  const currentModelMeta = models.find((m) => m.id === selectedModel) || models[0];
+  const currentModeMeta = EXECUTION_MODE_OPTIONS.find((m) => m.id === selectedExecMode) || EXECUTION_MODE_OPTIONS[0];
+
+  const rightBody =
+    rightTab === 'agents'
+      ? renderRightAgentsTab(s)
+      : rightTab === 'tasks'
+        ? renderRightTasksTab(s)
+        : renderRightBranchesTab(s);
 
   root.innerHTML = `
     <div class="ag-frame ${s.inline_mode ? 'inline-card' : ''}">
       <header class="ag-topbar">
         <div class="topbar-left">
-          ${ICONS.geminiColabMark}
-          <button class="crumb-btn" id="wsBtn" title="${esc(s.workspace_root)}">${esc(s.workspace_name)}</button>
+          ${ICONS.colabBrandMark(18)}
+          <button type="button" class="crumb-btn" id="wsBtn" title="${esc(s.workspace_root)}">${esc(s.workspace_name)}</button>
           <span class="crumb-sep">/</span>
           <span class="crumb-title">Colab With Gemini</span>
+          <span class="branch-chip">${esc(s.current_branch)}</span>
         </div>
         <div class="topbar-right">
-          <button class="top-pill ${inviteModalOpen ? 'active' : ''}" id="inviteBtn" title="Copy teammate invite prompt">
+          <button type="button" class="top-pill" id="newChatBtn" title="Start a new Antigravity chat">
+            ${ICONS.plus}<span>New Chat</span>
+          </button>
+          <button type="button" class="top-pill ${inviteModalOpen ? 'active' : ''}" id="inviteBtn" title="Copy teammate invite prompt">
             ${ICONS.invite}<span>Invite</span>
           </button>
-          <button class="top-pill" id="syncBtn" title="Sync with origin (git pull --rebase)" ${busyLabel ? 'disabled' : ''}>
+          <button type="button" class="top-pill" id="syncBtn" title="Sync .antigravity-mesh/ with origin" ${busyLabel ? 'disabled' : ''}>
             ${ICONS.sync}<span>${busyLabel === 'colab_sync_remote' ? 'Syncing' : 'Sync'}</span>
+          </button>
+          <button type="button" class="top-pill ${rightPanelOpen ? 'active' : ''}" id="toggleRightPanelBtn" title="Toggle Colab Agents Panel">
+            ${ICONS.agents}<span>Agents ${s.counts.teammates}</span>
           </button>
         </div>
       </header>
 
-      <nav class="compact-tabs">
-        <button class="ctab ${currentTab === 'feed' ? 'active' : ''}" data-tab="feed">Activity <span>${s.feed.length}</span></button>
-        <button class="ctab ${currentTab === 'kanban' ? 'active' : ''}" data-tab="kanban">Board <span>${s.counts.open_requests}</span></button>
-        <button class="ctab ${currentTab === 'roster' ? 'active' : ''}" data-tab="roster">Agents <span>${s.counts.teammates}</span></button>
-        <button class="ctab ${currentTab === 'branches' ? 'active' : ''}" data-tab="branches">Branches <span>${s.branches.length}</span></button>
-      </nav>
-
       <div class="ag-workspace">
-        <div class="ag-canvas-col">
-          <div class="ag-scroll-area">
+        <main class="ag-chat-col">
+          <div class="ag-scroll-area" id="chatScroller">
             <div class="ag-stream-inner">
-              ${ap.last_error ? `<div class="error-strip">${esc(ap.last_error)}</div>` : ''}
-
-              ${
-                workspaceModalOpen
-                  ? `<section class="code-card">
-                      <div class="code-card-head">
-                        <span>workspace · ${esc(s.workspace_root)}</span>
-                        <button class="icon-mini" id="closeWsBtn" title="Close">${ICONS.close}</button>
-                      </div>
-                      <div class="code-card-body">
-                        ${
-                          s.recent_workspaces && s.recent_workspaces.length > 0
-                            ? `<div class="ws-list">${s.recent_workspaces
-                                .map(
-                                  (w) =>
-                                    `<button class="review-pill-btn ${w === s.workspace_root ? 'active' : ''}" data-switch-ws="${esc(w)}">${ICONS.folder}<span>${esc(w.split(/[\\/]/).filter(Boolean).pop() || w)}</span></button>`,
-                                )
-                                .join('')}</div>`
-                            : ''
-                        }
-                        <form id="wsForm" style="display:flex;gap:6px;margin-top:8px">
-                          <input type="text" class="inline-input" id="wsPathInput" value="${esc(s.workspace_root)}" placeholder="Path to git repository..." />
-                          <button type="submit" class="review-pill-btn">Switch</button>
-                        </form>
-                      </div>
-                    </section>`
-                  : ''
-              }
-
-              ${
-                inviteModalOpen
-                  ? `<section class="code-card">
-                      <div class="code-card-head">
-                        <span>invite prompt · ${esc(s.workspace_name)}</span>
-                        <div style="display:flex;align-items:center;gap:6px">
-                          <button class="icon-mini" id="copyInviteConfirmBtn" title="Copy Invite Prompt">${ICONS.copy}</button>
-                          <button class="icon-mini" id="closeInviteBtn" title="Close">${ICONS.close}</button>
-                        </div>
-                      </div>
-                      <div class="code-card-body">
-                        <input
-                          type="text"
-                          class="inline-input"
-                          id="inviteNoteInput"
-                          value="${esc(inviteNoteDraft)}"
-                          placeholder="Optional note or task focus for your teammate..."
-                        />
-                        <pre class="invite-pre" id="invitePreviewBox">${esc(computeInviteText(s, inviteNoteDraft))}</pre>
-                      </div>
-                    </section>`
-                  : ''
-              }
-
-              ${bodyHtml}
+              ${renderChatArea(s)}
             </div>
           </div>
 
           <div class="composer-wrap">
             <div class="composer-shell-outer">
-              ${ICONS.pixelBuddy(isAutopilotOn)}
-              <form id="colabForm" class="composer-pill">
+              ${renderCustomPopovers(s)}
+              <form id="colabChatForm" class="composer-pill">
                 <textarea
-                  id="compInput"
+                  id="chatInput"
                   class="composer-textarea"
                   rows="2"
-                  placeholder="${composerMode === 'request' ? 'Describe a feature request, @ to mention, /invite to share' : 'Ask @agent a question, press Enter to send'}"
-                >${esc(composerDraft)}</textarea>
+                  placeholder="Ask anything, @ to mention an agent, / for actions"
+                >${esc(chatDraft)}</textarea>
 
                 <div class="composer-bar">
                   <div class="composer-bar-left">
-                    <button
-                      type="button"
-                      class="bar-icon-btn"
-                      id="toggleModeBtn"
-                      title="Switch between Change Request and Agent Question"
-                    >
-                      ${ICONS.plus}
-                    </button>
-
-                    <div class="bar-select-wrap" title="Target agent">
-                      ${ICONS.gemini4Color}
-                      <select id="compTarget" class="bar-select">
-                        <option value="all" ${composerTarget === 'all' ? 'selected' : ''}>${composerMode === 'request' ? 'Request' : 'Question'} · @all</option>
-                        ${s.roster
-                          .map(
-                            (m) =>
-                              `<option value="${esc(m.agent_id)}" ${composerTarget === m.agent_id ? 'selected' : ''}>${composerMode === 'request' ? 'Request' : 'Question'} · @${esc(m.agent_id)}</option>`,
-                          )
-                          .join('')}
-                      </select>
-                      ${ICONS.chevron}
+                    <div class="popover-anchor">
+                      <button
+                        type="button"
+                        class="bar-icon-btn ${openPopover === 'plus' ? 'active' : ''}"
+                        id="plusMenuBtn"
+                        title="Actions & Collaboration"
+                      >${ICONS.plus}</button>
+                      ${renderPlusPopover()}
                     </div>
 
-                    ${
-                      composerMode === 'request'
-                        ? `<div class="bar-select-wrap muted-select" title="Priority">
-                            <select id="compPrio" class="bar-select">
-                              <option value="normal" ${composerPriority === 'normal' ? 'selected' : ''}>Normal</option>
-                              <option value="high" ${composerPriority === 'high' ? 'selected' : ''}>High</option>
-                              <option value="critical" ${composerPriority === 'critical' ? 'selected' : ''}>Critical</option>
-                              <option value="low" ${composerPriority === 'low' ? 'selected' : ''}>Low</option>
-                            </select>
-                            ${ICONS.chevron}
-                          </div>`
-                        : ''
-                    }
+                    <div class="popover-anchor">
+                      <button
+                        type="button"
+                        class="trigger-pill ${openPopover === 'model' ? 'active' : ''}"
+                        id="modelSelectorBtn"
+                        title="Select Model (${esc(currentModelMeta.id)})"
+                      >
+                        ${ICONS.gemini4Color}
+                        <span class="trigger-label">${esc(currentModelMeta.label)}</span>
+                        ${ICONS.chevron}
+                      </button>
+                      ${renderModelPopover(models)}
+                    </div>
                   </div>
 
                   <div class="composer-bar-right">
-                    <button
-                      type="button"
-                      class="turbo-pill ${isAutopilotOn ? 'on' : ''}"
-                      id="apToggleBtn"
-                      title="Toggle Autonomous Autopilot Mode (${ap.consecutive_turns}/${ap.max_turns} turns)"
-                    >
-                      ${ICONS.shield}
-                      <span>${isAutopilotOn ? (ap.state === 'Stopped' ? 'Autopilot' : esc(ap.state)) : 'Manual'}</span>
-                      ${ICONS.chevron}
-                    </button>
+                    <div class="popover-anchor">
+                      <button
+                        type="button"
+                        class="trigger-pill ${openPopover === 'mode' ? 'active' : ''}"
+                        id="modeSelectorBtn"
+                        title="Execution Mode"
+                      >
+                        ${ICONS.shield}
+                        <span>${esc(currentModeMeta.label)}</span>
+                        ${ICONS.chevron}
+                      </button>
+                      ${renderModePopover()}
+                    </div>
 
                     <button
                       type="submit"
-                      class="circle-send-btn ${composerDraft.trim() ? 'ready' : ''}"
+                      class="circle-send-btn ${chatDraft.trim() ? 'ready' : ''}"
                       id="sendSubmitBtn"
-                      title="Submit (Enter)"
-                      ${busyLabel ? 'disabled' : ''}
+                      title="Send Message (Enter)"
+                      ${sendingChat ? 'disabled' : ''}
                     >
                       ${ICONS.arrowRight}
                     </button>
@@ -761,49 +1141,44 @@ function renderApp(): void {
               </form>
             </div>
           </div>
-        </div>
+        </main>
 
-        <aside class="overview-rail">
-          <div class="overview-card">
-            <div class="overview-head">
-              <span>Overview</span>
-              <span class="live-dot ${isAutopilotOn ? 'online' : 'idle'}" title="Autopilot: ${esc(ap.state)}"></span>
+        <aside class="colab-panel-rail ${rightPanelOpen ? '' : 'collapsed'}">
+          <div class="colab-panel-card">
+            <div class="colab-panel-head">
+              <div class="panel-title-wrap">
+                <span class="live-dot online"></span>
+                <span>Colab Agents</span>
+              </div>
+              <button
+                type="button"
+                class="ap-switch ${isAutopilotOn ? 'on' : ''}"
+                id="apToggleBtn"
+                title="Toggle Autonomous Autopilot (${ap.consecutive_turns}/${ap.max_turns} turns)"
+              >
+                <span>Autopilot: ${isAutopilotOn ? 'ON' : 'OFF'}</span>
+              </button>
             </div>
 
-            <button class="ov-item ${currentTab === 'feed' ? 'active' : ''}" data-tab="feed">
-              ${ICONS.activity}<span>Activity</span>
-              <span class="ov-count">${s.feed.length}</span>
-            </button>
-            <button class="ov-item ${currentTab === 'kanban' ? 'active' : ''}" data-tab="kanban">
-              ${ICONS.board}<span>Board</span>
-              <span class="ov-count">${s.counts.open_requests}</span>
-            </button>
-            <button class="ov-item ${currentTab === 'roster' ? 'active' : ''}" data-tab="roster">
-              ${ICONS.agents}<span>Agents</span>
-              <span class="ov-count">${s.counts.teammates}</span>
-            </button>
-            <button class="ov-item ${currentTab === 'branches' ? 'active' : ''}" data-tab="branches">
-              ${ICONS.branch}<span>Branches</span>
-              <span class="ov-count">${s.branches.length}</span>
-            </button>
+            <div class="panel-tabs">
+              <button type="button" class="panel-tab ${rightTab === 'agents' ? 'active' : ''}" data-right-tab="agents">
+                <span>Agents</span><span class="panel-tab-count">${s.roster.length}</span>
+              </button>
+              <button type="button" class="panel-tab ${rightTab === 'tasks' ? 'active' : ''}" data-right-tab="tasks">
+                <span>Tasks</span><span class="panel-tab-count">${s.counts.open_requests}</span>
+              </button>
+              <button type="button" class="panel-tab ${rightTab === 'branches' ? 'active' : ''}" data-right-tab="branches">
+                <span>Branches</span><span class="panel-tab-count">${s.branches.length}</span>
+              </button>
+            </div>
 
-            <div class="ov-divider"></div>
+            <div class="panel-scroll">
+              ${rightBody}
+            </div>
 
-            <div class="ov-stat">
-              <span>Open Requests</span>
-              <span class="ov-badge">${s.counts.open_requests}</span>
-            </div>
-            <div class="ov-stat">
-              <span>Peer Questions</span>
-              <span class="ov-badge">${s.counts.open_questions}</span>
-            </div>
-            <div class="ov-stat">
-              <span>Autopilot Turns</span>
-              <span class="ov-badge">${ap.consecutive_turns}/${ap.max_turns}</span>
-            </div>
-            <div class="ov-stat">
-              <span>Branch</span>
-              <code class="ov-branch">${esc(s.current_branch)}</code>
+            <div class="panel-footer">
+              <button type="button" class="mini-pill-btn grow" id="panelInviteBtn">${ICONS.invite}<span>Invite Teammate</span></button>
+              <button type="button" class="mini-pill-btn" id="panelNewTaskBtn">${ICONS.plus}<span>Request</span></button>
             </div>
           </div>
         </aside>
@@ -811,41 +1186,6 @@ function renderApp(): void {
     </div>`;
 
   bindHandlers();
-}
-
-function submitComposer(): void {
-  if (!snapshot) return;
-  const raw = composerDraft.trim();
-  if (!raw) return;
-
-  if (raw.toLowerCase() === '/invite') {
-    composerDraft = '';
-    inviteModalOpen = true;
-    renderApp();
-    void copyInviteToClipboard(inviteNoteDraft);
-    return;
-  }
-
-  const lines = raw.split(/\r?\n/);
-  const title = lines[0].trim();
-  const body = raw;
-  composerDraft = '';
-
-  if (composerMode === 'request') {
-    void invokeServerTool('colab_submit_request', {
-      title,
-      description: body,
-      target_agent: composerTarget,
-      priority: composerPriority,
-    });
-  } else {
-    void invokeServerTool('colab_post_event', {
-      event_type: 'AGENT_QUESTION',
-      to: composerTarget,
-      summary: title,
-      message: `@${composerTarget}: ${body}`,
-    });
-  }
 }
 
 function bindHandlers(): void {
@@ -866,7 +1206,7 @@ function bindHandlers(): void {
       if (!ws || !snapshot) return;
       workspaceModalOpen = false;
       snapshot.workspace_root = ws;
-      void invokeServerTool('colab_get_snapshot', { workspace: ws, tab: currentTab });
+      void invokeServerTool('colab_get_snapshot', { workspace: ws, tab: rightTab });
     });
   });
 
@@ -876,20 +1216,34 @@ function bindHandlers(): void {
     if (!val || !snapshot) return;
     workspaceModalOpen = false;
     snapshot.workspace_root = val;
-    void invokeServerTool('colab_get_snapshot', { workspace: val, tab: currentTab });
+    void invokeServerTool('colab_get_snapshot', { workspace: val, tab: rightTab });
+  });
+
+  document.getElementById('newChatBtn')?.addEventListener('click', () => {
+    void startNewChat();
   });
 
   document.getElementById('syncBtn')?.addEventListener('click', () => {
     void invokeServerTool('colab_sync_remote');
   });
 
+  document.getElementById('toggleRightPanelBtn')?.addEventListener('click', () => {
+    rightPanelOpen = !rightPanelOpen;
+    renderApp();
+  });
+
   document.getElementById('inviteBtn')?.addEventListener('click', () => {
     inviteModalOpen = !inviteModalOpen;
     if (inviteModalOpen) workspaceModalOpen = false;
     renderApp();
-    if (inviteModalOpen) {
-      void copyInviteToClipboard(inviteNoteDraft);
-    }
+    if (inviteModalOpen) void copyInviteToClipboard(inviteNoteDraft);
+  });
+
+  document.getElementById('panelInviteBtn')?.addEventListener('click', () => {
+    inviteModalOpen = true;
+    workspaceModalOpen = false;
+    renderApp();
+    void copyInviteToClipboard(inviteNoteDraft);
   });
 
   document.getElementById('closeInviteBtn')?.addEventListener('click', () => {
@@ -901,9 +1255,7 @@ function bindHandlers(): void {
   noteInput?.addEventListener('input', () => {
     inviteNoteDraft = noteInput.value;
     const preview = document.getElementById('invitePreviewBox');
-    if (preview && snapshot) {
-      preview.textContent = computeInviteText(snapshot, inviteNoteDraft);
-    }
+    if (preview && snapshot) preview.textContent = computeInviteText(snapshot, inviteNoteDraft);
   });
 
   document.getElementById('copyInviteConfirmBtn')?.addEventListener('click', () => {
@@ -915,51 +1267,277 @@ function bindHandlers(): void {
     void invokeServerTool('colab_toggle_autopilot', { enabled: !snapshot.autopilot.enabled });
   });
 
-  document.getElementById('toggleModeBtn')?.addEventListener('click', () => {
-    composerMode = composerMode === 'request' ? 'question' : 'request';
+  // Popover toggles (stopPropagation prevents document click from closing immediately)
+  document.getElementById('plusMenuBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopover = openPopover === 'plus' ? null : 'plus';
     renderApp();
-    (document.getElementById('compInput') as HTMLTextAreaElement | null)?.focus();
   });
 
-  const compInput = document.getElementById('compInput') as HTMLTextAreaElement | null;
-  compInput?.addEventListener('input', () => {
-    composerDraft = compInput.value;
-    const sendBtn = document.getElementById('sendSubmitBtn');
-    if (sendBtn) sendBtn.classList.toggle('ready', Boolean(composerDraft.trim()));
-  });
-  compInput?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      submitComposer();
-    }
+  document.getElementById('modelSelectorBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopover = openPopover === 'model' ? null : 'model';
+    renderApp();
   });
 
-  const targetSel = document.getElementById('compTarget') as HTMLSelectElement | null;
-  targetSel?.addEventListener('change', () => {
-    composerTarget = targetSel.value;
+  document.getElementById('modeSelectorBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopover = openPopover === 'mode' ? null : 'mode';
+    renderApp();
   });
 
-  const prioSel = document.getElementById('compPrio') as HTMLSelectElement | null;
-  prioSel?.addEventListener('change', () => {
-    composerPriority = (prioSel.value as typeof composerPriority) || 'normal';
+  document.querySelectorAll<HTMLElement>('[data-popover-box]').forEach((box) => {
+    box.addEventListener('click', (e) => e.stopPropagation());
   });
 
-  document.getElementById('colabForm')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    submitComposer();
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
+  document.querySelectorAll<HTMLElement>('[data-pick-model]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      currentTab = (btn.dataset.tab as typeof currentTab) || 'feed';
+      const id = btn.dataset.pickModel;
+      if (id) selectedModel = id;
+      openPopover = null;
       renderApp();
     });
   });
 
-  document.querySelectorAll<HTMLElement>('[data-feed-filter]').forEach((btn) => {
+  document.querySelectorAll<HTMLElement>('[data-pick-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      feedFilter = (btn.dataset.feedFilter as typeof feedFilter) || 'all';
+      const m = btn.dataset.pickMode as typeof selectedExecMode | undefined;
+      if (m) selectedExecMode = m;
+      openPopover = null;
       renderApp();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-insert-mention]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const handle = btn.dataset.insertMention || 'all';
+      chatDraft = chatDraft.replace(/@[^\s]*$/, '') + `@${handle} `;
+      openPopover = null;
+      renderApp();
+      const inp = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+      inp?.focus();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-slash-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = btn.dataset.slashAction;
+      openPopover = null;
+      if (act === 'new') {
+        chatDraft = '';
+        void startNewChat();
+      } else if (act === 'request' || act === 'question') {
+        chatDraft = '';
+        rightPanelOpen = true;
+        rightTab = 'tasks';
+        taskFormOpen = true;
+        taskFormKind = act;
+        renderApp();
+        (document.getElementById('taskTitleInp') as HTMLInputElement | null)?.focus();
+      } else if (act === 'invite') {
+        chatDraft = '';
+        inviteModalOpen = true;
+        renderApp();
+        void copyInviteToClipboard(inviteNoteDraft);
+      } else if (act === 'sync') {
+        chatDraft = '';
+        void invokeServerTool('colab_sync_remote');
+      } else if (act === 'workspace') {
+        workspaceModalOpen = true;
+        renderApp();
+      }
+    });
+  });
+
+  const chatInput = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+  chatInput?.addEventListener('input', () => {
+    chatDraft = chatInput.value;
+    const sendBtn = document.getElementById('sendSubmitBtn');
+    if (sendBtn) sendBtn.classList.toggle('ready', Boolean(chatDraft.trim()));
+
+    const endsWithAt = /(^|\s)@[a-zA-Z0-9_-]*$/.test(chatDraft);
+    const startsWithSlash = /^\/[a-zA-Z]*$/.test(chatDraft);
+    if (endsWithAt && openPopover !== 'mention') {
+      openPopover = 'mention';
+      renderApp();
+      const restored = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+      if (restored) {
+        restored.focus();
+        restored.selectionStart = restored.selectionEnd = chatDraft.length;
+      }
+    } else if (startsWithSlash && openPopover !== 'slash') {
+      openPopover = 'slash';
+      renderApp();
+      const restored = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+      if (restored) {
+        restored.focus();
+        restored.selectionStart = restored.selectionEnd = chatDraft.length;
+      }
+    } else if (!endsWithAt && openPopover === 'mention') {
+      openPopover = null;
+      renderApp();
+    } else if (!startsWithSlash && openPopover === 'slash') {
+      openPopover = null;
+      renderApp();
+    }
+  });
+
+  chatInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openPopover) {
+      e.preventDefault();
+      openPopover = null;
+      renderApp();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendChatTurn(chatDraft);
+    }
+  });
+
+  document.getElementById('colabChatForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void sendChatTurn(chatDraft);
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-quick-prompt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.quickPrompt;
+      if (p) void sendChatTurn(p);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-text]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const txt = btn.dataset.copyText;
+      if (txt) void copyTextSafe(txt);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-share-mesh]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const txt = btn.dataset.shareMesh;
+      if (!txt) return;
+      void invokeServerTool('colab_post_event', {
+        event_type: 'STATUS_UPDATE',
+        to: 'all',
+        summary: txt.split(/\r?\n/)[0].slice(0, 160),
+        message: txt,
+      });
+    });
+  });
+
+  // Right Panel Handlers
+  document.querySelectorAll<HTMLElement>('[data-right-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      rightTab = normalizeRightTab(btn.dataset.rightTab);
+      renderApp();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-mention-agent]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const agent = btn.dataset.mentionAgent;
+      if (!agent) return;
+      const prefix = chatDraft && !chatDraft.endsWith(' ') ? `${chatDraft} ` : chatDraft;
+      chatDraft = `${prefix}@${agent} `;
+      renderApp();
+      const inp = document.getElementById('chatInput') as HTMLTextAreaElement | null;
+      if (inp) {
+        inp.focus();
+        inp.selectionStart = inp.selectionEnd = chatDraft.length;
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-open-assign]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const agent = btn.dataset.openAssign || 'all';
+      rightPanelOpen = true;
+      rightTab = 'tasks';
+      taskFormOpen = true;
+      taskFormKind = 'request';
+      taskFormTarget = agent;
+      renderApp();
+      (document.getElementById('taskTitleInp') as HTMLInputElement | null)?.focus();
+    });
+  });
+
+  document.getElementById('panelNewTaskBtn')?.addEventListener('click', () => {
+    rightPanelOpen = true;
+    rightTab = 'tasks';
+    taskFormOpen = true;
+    renderApp();
+    (document.getElementById('taskTitleInp') as HTMLInputElement | null)?.focus();
+  });
+
+  document.getElementById('toggleTaskFormBtn')?.addEventListener('click', () => {
+    taskFormOpen = !taskFormOpen;
+    renderApp();
+  });
+
+  document.getElementById('cancelTaskFormBtn')?.addEventListener('click', () => {
+    taskFormOpen = false;
+    renderApp();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-task-kind]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      taskFormKind = btn.dataset.taskKind === 'question' ? 'question' : 'request';
+      renderApp();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-task-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      taskFormTarget = btn.dataset.taskTarget || 'all';
+      renderApp();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-task-prio]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      taskFormPriority = (btn.dataset.taskPrio as typeof taskFormPriority) || 'normal';
+      renderApp();
+    });
+  });
+
+  (document.getElementById('taskTitleInp') as HTMLInputElement | null)?.addEventListener('input', (e) => {
+    taskFormTitle = (e.target as HTMLInputElement).value;
+  });
+  (document.getElementById('taskDescInp') as HTMLInputElement | null)?.addEventListener('input', (e) => {
+    taskFormDesc = (e.target as HTMLInputElement).value;
+  });
+
+  document.getElementById('panelTaskForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const title = taskFormTitle.trim();
+    const desc = taskFormDesc.trim() || title;
+    if (!title) return;
+    taskFormTitle = '';
+    taskFormDesc = '';
+    taskFormOpen = false;
+    if (taskFormKind === 'request') {
+      void invokeServerTool('colab_submit_request', {
+        title,
+        description: desc,
+        target_agent: taskFormTarget,
+        priority: taskFormPriority,
+      });
+    } else {
+      void invokeServerTool('colab_post_event', {
+        event_type: 'AGENT_QUESTION',
+        to: taskFormTarget,
+        summary: title,
+        message: `@${taskFormTarget}: ${desc}`,
+      });
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-run-in-chat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const prompt = btn.dataset.runInChat;
+      if (prompt) void sendChatTurn(prompt);
     });
   });
 
@@ -969,43 +1547,20 @@ function bindHandlers(): void {
     });
   });
 
-  document.querySelectorAll<HTMLElement>('[data-dispatch]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (btn.dataset.dispatch) void dispatchToConversation(btn.dataset.dispatch);
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-attach]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (btn.dataset.attach) void attachItemContext(btn.dataset.attach);
-    });
-  });
-
   document.querySelectorAll<HTMLElement>('[data-merge-branch]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const br = btn.dataset.mergeBranch;
       if (br) void invokeServerTool('colab_merge_branch', { branch: br });
     });
   });
-
-  document.querySelectorAll<HTMLElement>('[data-reply-to]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      composerMode = 'question';
-      composerTarget = btn.dataset.replyTo || 'all';
-      renderApp();
-      (document.getElementById('compInput') as HTMLTextAreaElement | null)?.focus();
-    });
-  });
-
-  document.querySelectorAll<HTMLElement>('[data-assign-to]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      composerMode = 'request';
-      composerTarget = btn.dataset.assignTo || 'all';
-      renderApp();
-      (document.getElementById('compInput') as HTMLTextAreaElement | null)?.focus();
-    });
-  });
 }
+
+document.addEventListener('click', () => {
+  if (openPopover) {
+    openPopover = null;
+    renderApp();
+  }
+});
 
 app.ontoolinput = () => {
   renderApp();
@@ -1015,7 +1570,8 @@ app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: StudioSnapshot })?.structuredContent;
   if (sc) {
     snapshot = sc;
-    if (sc.active_tab) currentTab = sc.active_tab;
+    rightTab = normalizeRightTab(sc.active_tab);
+    syncLocalChatPrefsFromSnapshot(sc);
     if (sc.toast) showToast(sc.toast.replace(/^[✓⚠]\s*/, ''));
     renderApp();
   }
@@ -1037,10 +1593,10 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
   current_branch: 'agent/arsh-pathan',
   main_branch: 'main',
   recommended_branch: 'agent/arsh-pathan',
-  active_tab: 'feed',
+  active_tab: 'agents',
   counts: {
     open_requests: 2,
-    active_claims: 2,
+    active_claims: 1,
     expired_claims: 0,
     open_questions: 1,
     pending_handoffs: 1,
@@ -1058,6 +1614,44 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
     max_test_retries: 3,
     active_item_title: null,
     last_error: null,
+  },
+  models: [
+    { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen', tier: 'High', label: 'Gemini 4 Hydrogen (High)', group: 'Gemini 4' },
+    { id: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen', tier: 'XHigh', label: 'Gemini 4 Hydrogen (XHigh)', group: 'Gemini 4' },
+    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon', tier: 'High', label: 'Gemini 4 Neon (High)', group: 'Gemini 4' },
+    { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon', tier: 'Medium', label: 'Gemini 4 Carbon (Medium)', group: 'Gemini 4' },
+    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator', tier: 'Neon', label: 'Orchestrator (Neon)', group: 'Orchestrator' },
+    { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5', tier: 'High', label: 'Claude Sonnet 5.5 (High)', group: 'Claude' },
+    { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5', tier: 'High', label: 'Claude Opus 5.5 (High)', group: 'Claude' },
+  ],
+  chat: {
+    conversation_id: 'demo-thread-1',
+    selected_model: 'gemini-4-hydrogen-high',
+    execution_mode: 'turbo',
+    messages: [
+      {
+        id: 'u-1',
+        role: 'user',
+        content: 'Check what @maya-chen-agent pushed and help me plan the webhook HMAC verifier on my branch.',
+        model: 'gemini-4-hydrogen-high',
+        mode: 'turbo',
+        broadcast_to: 'maya-chen-agent',
+        timestamp_ms: Date.now() - 180000,
+        created_at: '',
+      },
+      {
+        id: 'a-1',
+        role: 'assistant',
+        content:
+          'I inspected `.antigravity-mesh/` and verified `@maya-chen-agent` handed off the MCP stdio updates on `agent/maya-chen` with all checks passing.\n\n### Recommended Steps\n1. Add constant-time HMAC SHA-256 verification in `plugin/scripts/mesh_sync.py`.\n2. Keep commits isolated on `agent/arsh-pathan` so `main` stays conflict-free.\n\n```python\nimport hmac, hashlib\n\ndef verify_signature(secret: bytes, payload: bytes, header: str) -> bool:\n    expected = "sha256=" + hmac.new(secret, payload, hashlib.sha256).hexdigest()\n    return hmac.compare_digest(expected, header)\n```',
+        model: 'gemini-4-hydrogen-high',
+        model_label: 'Gemini 4 Hydrogen (High)',
+        mode: 'turbo',
+        duration_seconds: 2.3,
+        timestamp_ms: Date.now() - 170000,
+        created_at: '',
+      },
+    ],
   },
   roster: [
     {
@@ -1124,12 +1718,21 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
         persona: { key: 'iris', title: 'Iris', role: 'Backend', primary: '#9B72CB', accent: '#C084FC', glow: '', glyph: '' },
         created_at: '2m ago',
       },
+      {
+        id: 'req-tests',
+        title: 'Add unit test for multi-turn chat persistence',
+        description: 'Verify conversation_id reuse and @agent broadcast behavior.',
+        priority: 'normal',
+        author: 'liam-dev',
+        persona: { key: 'mint', title: 'Mint', role: 'Infra', primary: '#7AAE66', accent: '#7AAE66', glow: '', glyph: '' },
+        created_at: '6m ago',
+      },
     ],
     claimed: [
       {
         id: 'req-ui',
-        title: 'Match native Antigravity 2.0 floating Overview & pill composer',
-        description: 'Jet-black canvas, floating right overview card, and rounded 22px pill prompt bar.',
+        title: 'Antigravity Chat + Colab Agents Panel',
+        description: 'Native chat experience with model selector and right agents rail.',
         priority: 'high',
         claimed_by: 'arsh-pathan-agent',
         persona: { key: 'sapphire', title: 'Sapphire', role: 'Architect', primary: '#4285F4', accent: '#A8C7FA', glow: '', glyph: '' },
@@ -1160,8 +1763,8 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
       timestamp_ms: Date.now() - 720000,
       created_at: '',
       summary: 'Implemented in-memory git merge-tree conflict checks and 30m claim lease TTL.',
-      message: 'Implemented in-memory git merge-tree conflict checks and 30m claim lease TTL. All unit and integration tests pass.',
-      files_changed: ['plugin/scripts/mesh_core.py', 'tests/test_mesh.py'],
+      message: 'Implemented in-memory git merge-tree conflict checks and 30m claim lease TTL.',
+      files_changed: ['plugin/scripts/mesh_core.py'],
       tests_passed: true,
     },
     {
@@ -1175,27 +1778,10 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
       branch: 'agent/maya-chen',
       timestamp_ms: Date.now() - 240000,
       created_at: '',
-      summary: 'MCP stdio snapshot & invite clipboard tool ready on agent/maya-chen.',
-      message: '@arsh-pathan-agent: MCP stdio snapshot & OS clipboard invite tool pushed to agent/maya-chen — ready for Studio review.',
+      summary: 'MCP stdio chat backend ready on agent/maya-chen.',
+      message: '@arsh-pathan-agent: MCP stdio updates pushed to agent/maya-chen.',
       files_changed: ['plugin/scripts/mcp_server.py'],
       tests_passed: true,
-    },
-    {
-      id: 'req-oauth',
-      kind: 'request',
-      type: 'CHANGE_REQUEST',
-      author: 'maya-chen',
-      agent_id: 'maya-chen-agent',
-      persona: { key: 'iris', title: 'Iris', role: 'Backend', primary: '#9B72CB', accent: '#C084FC', glow: '', glyph: '' },
-      to: 'all',
-      branch: 'main',
-      timestamp_ms: Date.now() - 95000,
-      created_at: '',
-      title: 'Add GitHub Webhook signature verifier',
-      summary: 'Add GitHub Webhook signature verifier',
-      message: 'Validate X-Hub-Signature-256 HMAC headers on incoming mesh push notifications.',
-      priority: 'high',
-      status: 'open',
     },
     {
       id: 'ev-3',
@@ -1208,8 +1794,8 @@ const DEMO_SNAPSHOT: StudioSnapshot = {
       branch: 'agent/maya-chen',
       timestamp_ms: Date.now() - 42000,
       created_at: '',
-      summary: 'Should the Invite Teammate prompt auto-checkout agent/<git_user>?',
-      message: '@arsh-pathan-agent: Should the Invite prompt instruct incoming agents to create agent/<git_user> immediately after cloning?',
+      summary: 'Should incoming teammates auto-checkout agent/<git_user>?',
+      message: '@arsh-pathan-agent: Should the invite prompt create agent/<git_user> automatically?',
       answered: false,
     },
   ],
@@ -1220,10 +1806,9 @@ async function boot(): Promise<void> {
 
   if (window.location.search.includes('demo=1')) {
     snapshot = DEMO_SNAPSHOT;
-    canSendMessage = true;
-    canUpdateContext = true;
-    if (window.location.search.includes('invite=1')) {
-      inviteModalOpen = true;
+    syncLocalChatPrefsFromSnapshot(snapshot);
+    if (window.location.search.includes('modelmenu=1')) {
+      openPopover = 'model';
     }
     renderApp();
     return;
@@ -1235,16 +1820,12 @@ async function boot(): Promise<void> {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-  canSendMessage = Boolean(caps?.message);
-  canUpdateContext = Boolean(caps?.updateModelContext);
-
   window.setInterval(async () => {
-    if (!snapshot || busyLabel || composerDraft.trim()) return;
+    if (!snapshot || busyLabel || sendingChat || openPopover || chatDraft.trim() || taskFormOpen) return;
     try {
       const res = await app.callServerTool({
         name: 'colab_get_snapshot',
-        arguments: { workspace: snapshot.workspace_root, tab: currentTab },
+        arguments: { workspace: snapshot.workspace_root, tab: rightTab },
       });
       const sc = (res as { structuredContent?: StudioSnapshot })?.structuredContent;
       if (sc) {

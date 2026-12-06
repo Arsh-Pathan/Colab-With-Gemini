@@ -1,31 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <linearGradient id="geminiPrimary" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4285F4"/>
-      <stop offset="48%" stop-color="#8B5CF6"/>
-      <stop offset="100%" stop-color="#EC4899"/>
+    <linearGradient id="colabPrimary" x1="36" y1="36" x2="174" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A8C7FA"/>
+      <stop offset="45%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
     </linearGradient>
-    <linearGradient id="geminiPartner" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="55%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#34D399"/>
+    <linearGradient id="colabSecondary" x1="128" y1="120" x2="220" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
-    <linearGradient id="orbitArc" x1="48" y1="196" x2="208" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA"/>
-      <stop offset="100%" stop-color="#34D399"/>
-    </linearGradient>
+    <mask id="colabInterlockCutout">
+      <rect x="0" y="0" width="256" height="256" fill="white"/>
+      <!-- Precision negative-space gap isolating the overlapping companion star -->
+      <path d="M174 108 C174 142 150 168 114 168 C150 168 174 194 174 228 C174 194 198 168 234 168 C198 168 174 142 174 108 Z" fill="black"/>
+    </mask>
   </defs>
 
-  <!-- Subtle collaboration orbital arcs (transparent background, 10% safe margin) -->
-  <path d="M56 176 A86 86 0 0 1 174 52" stroke="url(#orbitArc)" stroke-width="10" stroke-linecap="round" opacity="0.55"/>
-  <path d="M202 88 A86 86 0 0 1 92 204" stroke="url(#geminiPrimary)" stroke-width="10" stroke-linecap="round" opacity="0.45"/>
+  <!-- Primary 4-point architectural Gemini star -->
+  <path
+    d="M104 30 C104 75 75 106 28 106 C75 106 104 137 104 182 C104 137 133 106 180 106 C133 106 104 75 104 30 Z"
+    fill="url(#colabPrimary)"
+    mask="url(#colabInterlockCutout)"
+  />
 
-  <!-- Primary Google Gemini 4-point star -->
-  <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#geminiPrimary)"/>
-
-  <!-- Collaborative partner Gemini 4-point star -->
-  <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#geminiPartner)"/>
-
-  <!-- Crisp accent spark -->
-  <path d="M188 38 C188 50.5 180.5 58 168 58 C180.5 58 188 65.5 188 78 C188 65.5 195.5 58 208 58 C195.5 58 188 50.5 188 38 Z" fill="#FBBF24"/>
+  <!-- Companion 4-point collaborative Gemini star -->
+  <path
+    d="M174 118 C174 146 156 168 126 168 C156 168 174 190 174 218 C174 190 192 168 222 168 C192 168 174 146 174 118 Z"
+    fill="url(#colabSecondary)"
+  />
 </svg>

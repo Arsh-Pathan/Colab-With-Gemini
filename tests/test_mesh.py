@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "autopilot"))
 
 import mesh_core  # noqa: E402
 import mesh_sync  # noqa: E402
+from mcp_server import ColabStudioServer  # noqa: E402
 from autopilot_daemon import AutopilotDaemon  # noqa: E402
 
 
@@ -329,6 +330,8 @@ class MeshSystemTests(unittest.TestCase):
             self.assertIn("colab_copy_invite", tool_names)
             self.assertIn("colab_toggle_autopilot", tool_names)
             self.assertIn("colab_get_snapshot", tool_names)
+            self.assertIn("colab_chat_send", tool_names)
+            self.assertIn("colab_new_chat", tool_names)
             for tool in responses[2]["result"]["tools"]:
                 vis = tool.get("_meta", {}).get("ui", {}).get("visibility", [])
                 self.assertIn("model", vis, f"Tool {tool['name']} must include 'model' visibility")
@@ -337,9 +340,102 @@ class MeshSystemTests(unittest.TestCase):
             studio_snap = responses[3]["result"]["structuredContent"]
             self.assertEqual(studio_snap["agent_id"], "arsh-pathan-agent")
             self.assertIn("Join my ColabWithGemini", studio_snap["invite_prompt"])
+            self.assertTrue(len(studio_snap["models"]) >= 3)
+            self.assertIn("messages", studio_snap["chat"])
 
             invite_out = responses[4]["result"]["content"][0]["text"]
             self.assertIn("Help review API", invite_out)
+
+    def test_mcp_server_chat_send_persistence_and_peer_mention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ChatDemo"
+            data_dir = Path(tmp) / "plugin_data"
+            _init_repo(repo, "alice")
+            dirs = mesh_core.ensure_mesh_dirs(repo)
+            (repo / "README.md").write_text("# Chat Demo\n", encoding="utf-8")
+            # Seed a peer event so @bob-agent is present in the roster
+            mesh_core.write_immutable_record(
+                dirs["events"],
+                "bob",
+                {"type": "STATUS_UPDATE", "to": "all", "branch": "agent/bob", "summary": "Bob online"},
+                timestamp_ms=1700000001000,
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            server = ColabStudioServer(data_dir=data_dir)
+            initial_snap = server.build_snapshot(repo)
+            self.assertTrue(any("id" in m and "label" in m and "group" in m for m in initial_snap["models"]))
+            self.assertEqual(initial_snap["chat"]["messages"], [])
+
+            events_before = list(dirs["events"].glob("*.json"))
+
+            # Turn 1: normal chat turn (should NOT emit mesh event)
+            with patch.object(
+                server,
+                "_invoke_agy_chat",
+                return_value={
+                    "ok": True,
+                    "conversation_id": "conv-123",
+                    "response": "Architecture looks clean.",
+                    "duration_seconds": 1.2,
+                },
+            ) as mocked_invoke:
+                res1 = server.call_tool(
+                    "colab_chat_send",
+                    {
+                        "workspace": str(repo),
+                        "message": "Explain the architecture",
+                        "model": "gemini-4-neon-high",
+                        "execution_mode": "plan",
+                    },
+                )
+                self.assertFalse(res1.get("isError", False))
+                mocked_invoke.assert_called_once()
+                self.assertIsNone(mocked_invoke.call_args.kwargs["conversation_id"])
+
+            snap1 = res1["structuredContent"]
+            self.assertEqual(snap1["chat"]["conversation_id"], "conv-123")
+            self.assertEqual(snap1["chat"]["selected_model"], "gemini-4-neon-high")
+            self.assertEqual(snap1["chat"]["execution_mode"], "plan")
+            self.assertEqual(len(snap1["chat"]["messages"]), 2)
+            self.assertEqual(len(list(dirs["events"].glob("*.json"))), len(events_before))
+
+            # Turn 2: mention @bob-agent (reuses conv-123 AND emits AGENT_QUESTION)
+            with patch.object(
+                server,
+                "_invoke_agy_chat",
+                return_value={
+                    "ok": True,
+                    "conversation_id": "conv-123",
+                    "response": "Sent question to @bob-agent.",
+                    "duration_seconds": 0.9,
+                },
+            ) as mocked_invoke2:
+                res2 = server.call_tool(
+                    "colab_chat_send",
+                    {
+                        "workspace": str(repo),
+                        "message": "Hey @bob-agent should we refactor auth?",
+                        "model": "gemini-4-neon-high",
+                        "execution_mode": "turbo",
+                    },
+                )
+                self.assertEqual(mocked_invoke2.call_args.kwargs["conversation_id"], "conv-123")
+
+            events_after = list(dirs["events"].glob("*.json"))
+            self.assertEqual(len(events_after), len(events_before) + 1)
+            new_ev = json.loads((set(events_after) - set(events_before)).pop().read_text(encoding="utf-8"))
+            self.assertEqual(new_ev["type"], "AGENT_QUESTION")
+            self.assertEqual(new_ev["to"], "bob-agent")
+
+            # New chat clears messages and conversation_id while keeping model/mode preferences
+            res3 = server.call_tool("colab_new_chat", {"workspace": str(repo)})
+            snap3 = res3["structuredContent"]
+            self.assertIsNone(snap3["chat"]["conversation_id"])
+            self.assertEqual(snap3["chat"]["messages"], [])
+            self.assertEqual(snap3["chat"]["selected_model"], "gemini-4-neon-high")
+            self.assertEqual(snap3["chat"]["execution_mode"], "turbo")
 
 
 if __name__ == "__main__":

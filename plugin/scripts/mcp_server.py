@@ -17,10 +17,15 @@ operations to both the agent and the interactive UI.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -52,6 +57,49 @@ from mesh_core import (  # noqa: E402
 APP_URI = "ui://colabwithgemini/studio.html"
 HTML_PATH = PLUGIN_ROOT / "assets" / "colab_app.html"
 
+VALID_EXECUTION_MODES = ("turbo", "auto", "accept-edits", "plan")
+
+FALLBACK_MODELS: List[Dict[str, str]] = [
+    {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen", "tier": "High", "label": "Gemini 4 Hydrogen (High)", "group": "Gemini 4"},
+    {"id": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen", "tier": "XHigh", "label": "Gemini 4 Hydrogen (XHigh)", "group": "Gemini 4"},
+    {"id": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen", "tier": "Medium", "label": "Gemini 4 Hydrogen (Medium)", "group": "Gemini 4"},
+    {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon", "tier": "High", "label": "Gemini 4 Neon (High)", "group": "Gemini 4"},
+    {"id": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon", "tier": "XHigh", "label": "Gemini 4 Neon (XHigh)", "group": "Gemini 4"},
+    {"id": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon", "tier": "Medium", "label": "Gemini 4 Carbon (Medium)", "group": "Gemini 4"},
+    {"id": "gemini-4-carbon-high", "name": "Gemini 4 Carbon", "tier": "High", "label": "Gemini 4 Carbon (High)", "group": "Gemini 4"},
+    {"id": "gemini-pro-orchestrator-neon", "name": "Orchestrator", "tier": "Neon", "label": "Orchestrator (Neon)", "group": "Orchestrator"},
+    {"id": "gemini-pro-orchestrator", "name": "Orchestrator", "tier": "Carbon", "label": "Orchestrator (Carbon)", "group": "Orchestrator"},
+    {"id": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5", "tier": "High", "label": "Claude Sonnet 5.5 (High)", "group": "Claude"},
+    {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5", "tier": "High", "label": "Claude Opus 5.5 (High)", "group": "Claude"},
+]
+
+
+def _classify_model_entry(model_id: str, label: str) -> Dict[str, str]:
+    clean_label = label.strip() or model_id
+    match = re.match(r"^(.*?)\s*\(([^)]+)\)\s*$", clean_label)
+    if match:
+        name = match.group(1).strip()
+        tier = match.group(2).strip()
+    else:
+        name = clean_label
+        tier = ""
+    low_id = model_id.lower()
+    if "orchestrator" in low_id:
+        group = "Orchestrator"
+    elif low_id.startswith("gemini-"):
+        group = "Gemini 4"
+    elif low_id.startswith("claude-"):
+        group = "Claude"
+    else:
+        group = "Models"
+    return {
+        "id": model_id,
+        "name": name,
+        "tier": tier,
+        "label": clean_label,
+        "group": group,
+    }
+
 
 def _configure_stdio() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -68,6 +116,220 @@ class ColabStudioServer:
         if self.data_dir:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.last_workspace: Optional[Path] = None
+        self._cached_models: Optional[List[Dict[str, str]]] = None
+
+    def _get_available_models(self) -> List[Dict[str, str]]:
+        if self._cached_models is not None:
+            return self._cached_models
+
+        agy_bin = shutil.which("agy")
+        parsed: List[Dict[str, str]] = []
+        if agy_bin:
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "models"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    for raw_line in proc.stdout.splitlines():
+                        line = raw_line.strip()
+                        if not line or line.lower().startswith("fetching ") or line.lower().startswith("available "):
+                            continue
+                        parts = line.split("\t", 1) if "\t" in line else re.split(r"\s{2,}", line, maxsplit=1)
+                        if len(parts) == 2 and parts[0].strip() and " " not in parts[0].strip():
+                            parsed.append(_classify_model_entry(parts[0].strip(), parts[1].strip()))
+            except Exception:
+                pass
+
+        self._cached_models = parsed if parsed else [dict(m) for m in FALLBACK_MODELS]
+        return self._cached_models
+
+    def _chat_file(self, repo_root: Path) -> Path:
+        base = self.data_dir if self.data_dir else (Path.home() / ".antigravity-mesh-studio")
+        ws_hash = hashlib.sha1(str(repo_root.resolve()).encode("utf-8")).hexdigest()[:16]
+        return base / "chats" / f"{ws_hash}.json"
+
+    def _load_chat_state(self, repo_root: Path) -> Dict[str, Any]:
+        models = self._get_available_models()
+        default_model = (
+            "gemini-4-hydrogen-high"
+            if any(m["id"] == "gemini-4-hydrogen-high" for m in models)
+            else models[0]["id"]
+        )
+        default_state: Dict[str, Any] = {
+            "conversation_id": None,
+            "selected_model": default_model,
+            "execution_mode": "turbo",
+            "messages": [],
+        }
+        path = self._chat_file(repo_root)
+        if not path.exists():
+            return default_state
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return default_state
+            sel_model = str(loaded.get("selected_model") or default_model)
+            exec_mode = str(loaded.get("execution_mode") or "turbo").lower()
+            if exec_mode not in VALID_EXECUTION_MODES:
+                exec_mode = "turbo"
+            messages = loaded.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+            conv_id = loaded.get("conversation_id")
+            return {
+                "conversation_id": str(conv_id) if isinstance(conv_id, str) and conv_id.strip() else None,
+                "selected_model": sel_model,
+                "execution_mode": exec_mode,
+                "messages": messages[-60:],
+            }
+        except Exception:
+            return default_state
+
+    def _save_chat_state(self, repo_root: Path, chat_state: Dict[str, Any]) -> None:
+        path = self._chat_file(repo_root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = {
+            "conversation_id": chat_state.get("conversation_id"),
+            "selected_model": chat_state.get("selected_model") or "gemini-4-hydrogen-high",
+            "execution_mode": chat_state.get("execution_mode") or "turbo",
+            "messages": list(chat_state.get("messages") or [])[-60:],
+            "updated_at": utc_now_iso(),
+        }
+        path.write_text(json.dumps(trimmed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _invoke_agy_chat(
+        self,
+        repo_root: Path,
+        message: str,
+        model: str,
+        execution_mode: str,
+        conversation_id: Optional[str],
+        state: Any,
+    ) -> Dict[str, Any]:
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            return {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "response": "`agy` CLI was not found on PATH. Ensure Antigravity CLI (`agy`) is installed to run interactive model turns.",
+                "duration_seconds": 0.0,
+            }
+
+        if conversation_id:
+            prompt = message
+        else:
+            peers = ", ".join(f"@{m['agent_id']}" for m in (state.roster or [])) or f"@{state.agent_id}"
+            prompt = (
+                f"[Colab With Gemini Context | workspace={repo_root.name} | branch={state.current_branch} "
+                f"| you=@{state.agent_id} | teammates={peers} | open_requests={len(state.open_requests)} "
+                f"| open_questions={len(state.open_questions)}]\n\n{message}"
+            )
+
+        cmd: List[str] = [
+            agy_bin,
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--model",
+            model,
+            "--print-timeout",
+            "180s",
+        ]
+        if execution_mode == "turbo":
+            cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
+        else:
+            cmd.extend(["--mode", execution_mode])
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=190,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "response": "Request timed out after 180s while waiting for Antigravity.",
+                "duration_seconds": round(time.monotonic() - started, 2),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "response": f"Failed to invoke `agy`: {exc}",
+                "duration_seconds": round(time.monotonic() - started, 2),
+            }
+
+        duration = round(time.monotonic() - started, 2)
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+
+        parsed_json: Optional[Dict[str, Any]] = None
+        if stdout:
+            try:
+                candidate = json.loads(stdout)
+                if isinstance(candidate, dict):
+                    parsed_json = candidate
+            except Exception:
+                for line in reversed(stdout.splitlines()):
+                    sline = line.strip()
+                    if sline.startswith("{") and sline.endswith("}"):
+                        try:
+                            candidate = json.loads(sline)
+                            if isinstance(candidate, dict):
+                                parsed_json = candidate
+                                break
+                        except Exception:
+                            continue
+
+        if parsed_json:
+            new_conv_id = str(parsed_json.get("conversation_id") or conversation_id or "").strip() or None
+            resp_text = str(parsed_json.get("response") or "").strip()
+            dur_val = float(parsed_json.get("duration_seconds") or duration)
+            status_val = str(parsed_json.get("status") or "SUCCESS").upper()
+            if proc.returncode == 0 and status_val != "ERROR":
+                return {
+                    "ok": True,
+                    "conversation_id": new_conv_id,
+                    "response": resp_text or "(Completed with empty response)",
+                    "duration_seconds": round(dur_val, 2),
+                    "usage": parsed_json.get("usage"),
+                }
+            return {
+                "ok": False,
+                "conversation_id": new_conv_id,
+                "response": resp_text or stderr or f"Antigravity returned status {status_val} (exit {proc.returncode}).",
+                "duration_seconds": round(dur_val, 2),
+            }
+
+        if proc.returncode == 0 and stdout:
+            return {
+                "ok": True,
+                "conversation_id": conversation_id,
+                "response": stdout,
+                "duration_seconds": duration,
+            }
+
+        return {
+            "ok": False,
+            "conversation_id": conversation_id,
+            "response": stderr or stdout or f"`agy` exited with code {proc.returncode}.",
+            "duration_seconds": duration,
+        }
 
     def _state_file(self) -> Path:
         if self.data_dir:
@@ -195,12 +457,14 @@ class ColabStudioServer:
     def build_snapshot(
         self,
         repo_root: Path,
-        active_tab: str = "feed",
+        active_tab: str = "agents",
         inline_mode: bool = False,
         toast: Optional[str] = None,
     ) -> Dict[str, Any]:
         state = load_mesh_state(repo_root)
         autopilot = self._read_autopilot_status(repo_root, state.agent_id, state.current_branch)
+        models = self._get_available_models()
+        chat_state = self._load_chat_state(repo_root)
 
         answered_ids = {
             str(e.get("question_id") or e.get("in_reply_to") or "")
@@ -336,6 +600,8 @@ class ColabStudioServer:
             "branches": state.agent_branches,
             "kanban": kanban,
             "feed": feed[-80:],
+            "models": models,
+            "chat": chat_state,
         }
 
     def list_tools(self) -> List[Dict[str, Any]]:
@@ -381,8 +647,8 @@ class ColabStudioServer:
                         },
                         "tab": {
                             "type": "string",
-                            "enum": ["feed", "kanban", "roster", "branches"],
-                            "description": "Initial Studio tab to focus.",
+                            "enum": ["agents", "tasks", "branches", "feed", "kanban", "roster"],
+                            "description": "Initial right-panel tab to focus.",
                         },
                     },
                 },
@@ -401,11 +667,55 @@ class ColabStudioServer:
                         "workspace": {"type": "string"},
                         "tab": {
                             "type": "string",
-                            "enum": ["feed", "kanban", "roster", "branches"],
+                            "enum": ["agents", "tasks", "branches", "feed", "kanban", "roster"],
                         },
                     },
                 },
                 "_meta": inline_meta,
+            },
+            {
+                "name": "colab_chat_send",
+                "title": "Send Colab Chat Turn",
+                "description": (
+                    "Send a normal Antigravity interactive chat message using the selected Gemini/Claude model "
+                    "and execution mode, automatically notifying mentioned `@agent` teammates on the mesh."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "message": {"type": "string", "description": "User prompt or @agent collaborative prompt."},
+                        "model": {"type": "string", "description": "Model ID from `agy models`."},
+                        "execution_mode": {
+                            "type": "string",
+                            "enum": ["turbo", "auto", "accept-edits", "plan"],
+                            "description": "Antigravity execution permission mode.",
+                        },
+                        "broadcast_to": {
+                            "type": "string",
+                            "description": "Optional teammate `@agent` handle or `all` to also post an AGENT_QUESTION event.",
+                        },
+                    },
+                    "required": ["message"],
+                },
+                "_meta": both_meta,
+            },
+            {
+                "name": "colab_new_chat",
+                "title": "Start New Colab Chat",
+                "description": "Clear the active Colab Studio chat conversation while keeping teammate mesh state intact.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "model": {"type": "string"},
+                        "execution_mode": {
+                            "type": "string",
+                            "enum": ["turbo", "auto", "accept-edits", "plan"],
+                        },
+                    },
+                },
+                "_meta": both_meta,
             },
             {
                 "name": "colab_get_snapshot",
@@ -527,7 +837,133 @@ class ColabStudioServer:
         repo_root = self.resolve_workspace(args.get("workspace"))
         dirs = ensure_mesh_dirs(repo_root)
         git_user = get_git_user(repo_root)
-        tab = str(args.get("tab") or "feed")
+        tab = str(args.get("tab") or "agents")
+
+        if name == "colab_new_chat":
+            chat = self._load_chat_state(repo_root)
+            if args.get("model"):
+                chat["selected_model"] = str(args["model"]).strip()
+            if args.get("execution_mode"):
+                mode = str(args["execution_mode"]).strip().lower()
+                if mode in VALID_EXECUTION_MODES:
+                    chat["execution_mode"] = mode
+            chat["conversation_id"] = None
+            chat["messages"] = []
+            self._save_chat_state(repo_root, chat)
+            snap = self.build_snapshot(repo_root, active_tab=tab, toast="Started a new chat")
+            return {
+                "content": [{"type": "text", "text": "Started a new chat."}],
+                "structuredContent": snap,
+            }
+
+        if name == "colab_chat_send":
+            message = str(args.get("message") or "").strip()
+            if not message:
+                snap = self.build_snapshot(repo_root, active_tab=tab, toast="Enter a message first")
+                return {
+                    "content": [{"type": "text", "text": "Message is empty."}],
+                    "structuredContent": snap,
+                    "isError": True,
+                }
+
+            chat = self._load_chat_state(repo_root)
+            models = self._get_available_models()
+            model = str(args.get("model") or chat.get("selected_model") or "gemini-4-hydrogen-high").strip()
+            exec_mode = str(args.get("execution_mode") or chat.get("execution_mode") or "turbo").strip().lower()
+            if exec_mode not in VALID_EXECUTION_MODES:
+                exec_mode = "turbo"
+
+            state_now = load_mesh_state(repo_root)
+            known_peers = {
+                str(m.get("agent_id") or "").lower(): str(m.get("agent_id") or "")
+                for m in (state_now.roster or [])
+                if m.get("agent_id") and str(m.get("agent_id")) != state_now.agent_id
+            }
+            raw_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", message)
+            matched_peers: List[str] = []
+            for raw_m in raw_mentions:
+                low_m = raw_m.lower()
+                if low_m in known_peers and known_peers[low_m] not in matched_peers:
+                    matched_peers.append(known_peers[low_m])
+
+            explicit_to = str(args.get("broadcast_to") or "").strip().lstrip("@")
+            broadcast_target: Optional[str] = None
+            if explicit_to:
+                broadcast_target = explicit_to
+            elif matched_peers:
+                broadcast_target = matched_peers[0]
+
+            mesh_note = None
+            if broadcast_target:
+                ev_path = write_immutable_record(
+                    dirs["events"],
+                    git_user,
+                    {
+                        "type": "AGENT_QUESTION",
+                        "to": broadcast_target,
+                        "branch": state_now.current_branch,
+                        "summary": message.splitlines()[0][:200],
+                        "message": message,
+                    },
+                )
+                ok_push, sync_msg = git_commit_and_push_paths(
+                    repo_root,
+                    [ev_path],
+                    commit_message=f"mesh(chat): {state_now.agent_id} -> @{broadcast_target}",
+                )
+                mesh_note = f"Shared with @{broadcast_target} ({sync_msg})" if ok_push else f"Queued for @{broadcast_target} ({sync_msg})"
+
+            now_stamp = int(time.time() * 1000)
+            user_turn = {
+                "id": f"msg-{now_stamp}-{uuid.uuid4().hex[:6]}",
+                "role": "user",
+                "content": message,
+                "model": model,
+                "mode": exec_mode,
+                "mentions": matched_peers,
+                "broadcast_to": broadcast_target,
+                "timestamp_ms": now_stamp,
+                "created_at": utc_now_iso(),
+            }
+            chat["selected_model"] = model
+            chat["execution_mode"] = exec_mode
+            chat["messages"] = (list(chat.get("messages") or []) + [user_turn])[-60:]
+            self._save_chat_state(repo_root, chat)
+
+            result = self._invoke_agy_chat(
+                repo_root=repo_root,
+                message=message,
+                model=model,
+                execution_mode=exec_mode,
+                conversation_id=chat.get("conversation_id"),
+                state=state_now,
+            )
+
+            if result.get("conversation_id"):
+                chat["conversation_id"] = result["conversation_id"]
+
+            model_meta = next((m for m in models if m["id"] == model), None)
+            assistant_turn = {
+                "id": f"msg-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
+                "role": "assistant",
+                "content": str(result.get("response") or ""),
+                "model": model,
+                "model_label": model_meta["label"] if model_meta else model,
+                "mode": exec_mode,
+                "duration_seconds": result.get("duration_seconds", 0.0),
+                "is_error": not bool(result.get("ok")),
+                "timestamp_ms": int(time.time() * 1000),
+                "created_at": utc_now_iso(),
+            }
+            chat["messages"] = (list(chat.get("messages") or []) + [assistant_turn])[-60:]
+            self._save_chat_state(repo_root, chat)
+
+            snap = self.build_snapshot(repo_root, active_tab=tab, toast=mesh_note)
+            return {
+                "content": [{"type": "text", "text": assistant_turn["content"]}],
+                "structuredContent": snap,
+                "isError": not bool(result.get("ok")),
+            }
 
         if name in ("open_colab_studio", "colab_board_card", "colab_get_snapshot"):
             inline_mode = name == "colab_board_card"

@@ -329,30 +329,60 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     font-size: 15px;
   }
   .bar-icon-btn:hover { background: var(--ag-hover); color: var(--ag-fg); }
-  .bar-select-wrap {
+  .popover-anchor { position: relative; display: inline-flex; }
+  .trigger-btn {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     height: 24px;
-    padding: 0 5px;
-    border-radius: 6px;
-  }
-  .bar-select-wrap:hover { background: var(--ag-hover); }
-  .bar-select {
-    appearance: none;
-    -webkit-appearance: none;
+    padding: 0 7px;
     border: 0;
+    border-radius: 6px;
     background: transparent;
     color: var(--ag-fg);
     font: inherit;
     font-size: 11px;
     font-weight: 500;
-    max-width: 112px;
-    cursor: pointer;
+    max-width: 132px;
+    white-space: nowrap;
   }
-  .bar-select.muted { color: var(--ag-fg-muted); max-width: 64px; }
-  .bar-select:focus { outline: none; }
-  .bar-select option { background: var(--ag-card); color: var(--ag-fg); }
+  .trigger-btn:hover, .trigger-btn.active { background: var(--ag-hover); }
+  .trigger-btn.muted { color: var(--ag-fg-muted); }
+  .trigger-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dark-pop {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    min-width: 170px;
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--ag-card);
+    border: 1px solid var(--ag-line-strong);
+    border-radius: 9px;
+    padding: 4px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.65);
+    z-index: 90;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .dark-pop.open { display: flex; }
+  .pop-opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    border: 0;
+    border-radius: 6px;
+    padding: 5px 8px;
+    background: transparent;
+    color: var(--ag-fg-2);
+    font-size: 11.5px;
+    text-align: left;
+  }
+  .pop-opt:hover { background: var(--ag-hover); color: var(--ag-fg); }
+  .pop-opt.sel { background: var(--ag-fill); color: var(--ag-fg); font-weight: 500; }
 
   .turbo-btn {
     display: inline-flex;
@@ -394,15 +424,19 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
       <div class="brand">
         <svg width="16" height="16" viewBox="0 0 256 256" fill="none">
           <defs>
-            <linearGradient id="sg1" x1="36" y1="36" x2="176" y2="176" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#4285F4"/><stop offset="50%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#EC4899"/>
+            <linearGradient id="sg1" x1="36" y1="36" x2="174" y2="178" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#A8C7FA"/><stop offset="45%" stop-color="#4285F4"/><stop offset="100%" stop-color="#1D4ED8"/>
             </linearGradient>
-            <linearGradient id="sg2" x1="128" y1="116" x2="224" y2="216" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#34D399"/>
+            <linearGradient id="sg2" x1="128" y1="120" x2="220" y2="218" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#7DD3FC"/><stop offset="55%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#2563EB"/>
             </linearGradient>
+            <mask id="sbMask">
+              <rect x="0" y="0" width="256" height="256" fill="white"/>
+              <path d="M174 108 C174 142 150 168 114 168 C150 168 174 194 174 228 C174 194 198 168 234 168 C198 168 174 142 174 108 Z" fill="black"/>
+            </mask>
           </defs>
-          <path d="M104 30 C104 75.5 75.5 104 30 104 C75.5 104 104 132.5 104 178 C104 132.5 132.5 104 178 104 C132.5 104 104 75.5 104 30 Z" fill="url(#sg1)"/>
-          <path d="M174 114 C174 143.2 155.2 162 126 162 C155.2 162 174 180.8 174 210 C174 180.8 192.8 162 222 162 C192.8 162 174 143.2 174 114 Z" fill="url(#sg2)"/>
+          <path d="M104 30 C104 75 75 106 28 106 C75 106 104 137 104 182 C104 137 133 106 180 106 C133 106 104 75 104 30 Z" fill="url(#sg1)" mask="url(#sbMask)"/>
+          <path d="M174 118 C174 146 156 168 126 168 C156 168 174 190 174 218 C174 190 192 168 222 168 C192 168 174 146 174 118 Z" fill="url(#sg2)"/>
         </svg>
         <span class="brand-title">Colab With Gemini</span>
       </div>
@@ -430,23 +464,26 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
       <div class="composer-bar">
         <div class="bar-left">
           <button type="button" class="bar-icon-btn" id="modeToggleBtn" title="Switch Request / Question">+</button>
-          <div class="bar-select-wrap">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-              <defs>
-                <linearGradient id="g4v" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#EA4335"/><stop offset="34%" stop-color="#FBBC04"/><stop offset="68%" stop-color="#34A853"/><stop offset="100%" stop-color="#4285F4"/>
-                </linearGradient>
-              </defs>
-              <path d="M12 2C12 7.5 7.5 12 2 12C7.5 12 12 16.5 12 22C12 16.5 16.5 12 22 12C16.5 12 12 7.5 12 2Z" fill="url(#g4v)"/>
-            </svg>
-            <select id="cTarget" class="bar-select"><option value="all">Request · @all</option></select>
+          <div class="popover-anchor">
+            <button type="button" class="trigger-btn" id="targetTriggerBtn" title="Select Target Agent">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+                <defs>
+                  <linearGradient id="g4v" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#EA4335"/><stop offset="34%" stop-color="#FBBC04"/><stop offset="68%" stop-color="#34A853"/><stop offset="100%" stop-color="#4285F4"/>
+                  </linearGradient>
+                </defs>
+                <path d="M12 2C12 7.5 7.5 12 2 12C7.5 12 12 16.5 12 22C12 16.5 16.5 12 22 12C16.5 12 12 7.5 12 2Z" fill="url(#g4v)"/>
+              </svg>
+              <span class="trigger-txt" id="targetLabel">Request · @all</span>
+            </button>
+            <div class="dark-pop" id="targetPop"></div>
           </div>
-          <select id="cPrio" class="bar-select muted" title="Priority">
-            <option value="normal">Normal</option>
-            <option value="high">High</option>
-            <option value="critical">Critical</option>
-            <option value="low">Low</option>
-          </select>
+          <div class="popover-anchor" id="prioAnchor">
+            <button type="button" class="trigger-btn muted" id="prioTriggerBtn" title="Select Priority">
+              <span class="trigger-txt" id="prioLabel">Normal</span>
+            </button>
+            <div class="dark-pop" id="prioPop"></div>
+          </div>
         </div>
         <div class="bar-right">
           <button type="button" class="turbo-btn" id="apToggleBtn" title="Toggle Autopilot Mode">
@@ -472,6 +509,8 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
   let tab = 'feed';
   let filter = 'all';
   let mode = 'request';
+  let targetVal = 'all';
+  let prioVal = 'normal';
 
   function esc(s) {
     return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -486,14 +525,48 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
     return new Date(ms).toLocaleDateString();
   }
 
+  function closeAllPops() {
+    document.getElementById('targetPop').classList.remove('open');
+    document.getElementById('prioPop').classList.remove('open');
+  }
+
   function updateTargetSelect() {
-    if (!snap) return;
-    const sel = document.getElementById('cTarget');
-    const prev = sel.value;
     const prefix = mode === 'request' ? 'Request' : 'Question';
-    sel.innerHTML = '<option value="all">' + prefix + ' · @all</option>' +
-      snap.roster.map(r => '<option value="' + esc(r.agentId) + '">' + prefix + ' · @' + esc(r.agentId) + '</option>').join('');
-    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+    document.getElementById('targetLabel').textContent = prefix + ' · @' + targetVal;
+    const prioCap = prioVal.charAt(0).toUpperCase() + prioVal.slice(1);
+    document.getElementById('prioLabel').textContent = prioCap;
+
+    const prioPop = document.getElementById('prioPop');
+    prioPop.innerHTML = ['normal', 'high', 'critical', 'low'].map(p =>
+      '<button type="button" class="pop-opt ' + (prioVal === p ? 'sel' : '') + '" data-pick-prio="' + p + '">' +
+        '<span>' + p.charAt(0).toUpperCase() + p.slice(1) + '</span>' +
+      '</button>'
+    ).join('');
+    prioPop.querySelectorAll('[data-pick-prio]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        prioVal = btn.dataset.pickPrio;
+        closeAllPops();
+        updateTargetSelect();
+      });
+    });
+
+    const pop = document.getElementById('targetPop');
+    const peers = snap ? snap.roster.map(r => r.agentId) : [];
+    const options = ['all', ...peers];
+    pop.innerHTML = options.map(opt =>
+      '<button type="button" class="pop-opt ' + (targetVal === opt ? 'sel' : '') + '" data-pick-target="' + esc(opt) + '">' +
+        '<span>' + prefix + ' · @' + esc(opt) + '</span>' +
+      '</button>'
+    ).join('');
+    pop.querySelectorAll('[data-pick-target]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        targetVal = btn.dataset.pickTarget;
+        closeAllPops();
+        updateTargetSelect();
+      });
+    });
   }
 
   function render() {
@@ -580,12 +653,30 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
       type: mode === 'request' ? 'submitRequest' : 'submitQuestion',
       title,
       description: raw,
-      targetAgent: document.getElementById('cTarget').value,
-      priority: document.getElementById('cPrio').value,
+      targetAgent: targetVal,
+      priority: prioVal,
     });
     inp.value = '';
     document.getElementById('cSubmit').classList.remove('ready');
   }
+
+  document.getElementById('targetTriggerBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = document.getElementById('targetPop');
+    const wasOpen = pop.classList.contains('open');
+    closeAllPops();
+    updateTargetSelect();
+    if (!wasOpen) pop.classList.add('open');
+  });
+  document.getElementById('prioTriggerBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = document.getElementById('prioPop');
+    const wasOpen = pop.classList.contains('open');
+    closeAllPops();
+    updateTargetSelect();
+    if (!wasOpen) pop.classList.add('open');
+  });
+  document.addEventListener('click', closeAllPops);
 
   document.getElementById('syncBtn').addEventListener('click', () => vscode.postMessage({ type: 'sync' }));
   document.getElementById('inviteBtn').addEventListener('click', () => vscode.postMessage({ type: 'copyInvite' }));
@@ -595,7 +686,7 @@ export class AgentMeshViewProvider implements vscode.WebviewViewProvider {
   });
   document.getElementById('modeToggleBtn').addEventListener('click', () => {
     mode = mode === 'request' ? 'question' : 'request';
-    document.getElementById('cPrio').style.display = mode === 'request' ? '' : 'none';
+    document.getElementById('prioAnchor').style.display = mode === 'request' ? 'inline-flex' : 'none';
     document.getElementById('cInput').placeholder = mode === 'request'
       ? 'Describe a feature request, @ to mention, Enter to send'
       : 'Ask @agent a question, Enter to send';
